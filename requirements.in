@@ -4,17 +4,14 @@ pydantic-settings
 structlog
 tzdata  # zoneinfo data for America/Los_Angeles quota resets on Windows / slim images
 
-# Ingestion
+# Ingestion (tokens are estimated locally: no tokenizer dependency)
 pypdf
-# token counting uses the embedding model tokenizer (transformers)
 
-# Retrieval (embeddings + rerank run locally)
-sentence-transformers
-transformers
+# Retrieval (vectors from Gemini embeddings; no local ML models)
 chromadb
 rank-bm25
 
-# LLM
+# LLM: generation + embeddings
 google-genai
 
 # API

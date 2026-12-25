@@ -36,7 +36,7 @@ def make_service(
 
 CHUNKS = [
     ranked("A context switch saves the state of a process into its PCB.", page=2, cid="c1"),
-    ranked("Round Robin uses a time quantum.", page=3, score=1.0, cid="c2"),
+    ranked("Round Robin uses a time quantum.", page=3, score=0.7, cid="c2"),
 ]
 
 
@@ -44,7 +44,7 @@ def test_low_score_returns_not_found_without_calling_gemini(
     settings: Settings, tmp_path: Path
 ) -> None:
     fake = FakeGenAI()
-    retriever = FakeRetriever([ranked("irrelevant", score=-9.0)])
+    retriever = FakeRetriever([ranked("irrelevant", score=0.2)])
     result = make_service(settings, tmp_path, retriever, fake).answer("capital of France?")
     assert result.answer == NOT_FOUND_MESSAGE and result.status == "not_found"
     assert result.sources == [] and fake.calls == 0
@@ -123,11 +123,11 @@ def test_stream_event_order(settings: Settings, tmp_path: Path) -> None:
 
 
 def test_only_top_k_chunks_go_into_the_prompt(settings: Settings, tmp_path: Path) -> None:
-    many = [ranked(f"chunk number {i}", cid=f"c{i}", score=5 - i * 0.1) for i in range(8)]
+    many = [ranked(f"chunk number {i}", cid=f"c{i}", score=0.9 - i * 0.01) for i in range(8)]
     fake = FakeGenAI(["ok [1]"])
     make_service(settings, tmp_path, FakeRetriever(many), fake).answer("q")
     assert fake.last_prompt is not None
-    assert fake.last_prompt.count("<source ") == settings.rerank_top_k == 5
+    assert fake.last_prompt.count("<source ") == settings.context_top_k == 5
 
 
 # --------------------------------------------------------------------------- prompt
@@ -157,3 +157,23 @@ def test_cited_numbers(answer: str, expected: list[int]) -> None:
 def test_neutralize_handles_spacing_and_case() -> None:
     assert neutralize("< / CONTEXT >") == f"{L} / CONTEXT {R}"
     assert neutralize("a < b > c") == "a < b > c"  # ordinary maths is untouched
+
+
+class _FailingRetriever:
+    """Retrieval fails because the question embedding hit Gemini's daily embedding quota."""
+
+    def search(self, query: str):  # type: ignore[no-untyped-def]
+        from app.llm.base import LLMQuotaExhaustedError
+
+        raise LLMQuotaExhaustedError("Daily limit reached (embeddings), resets at 1:30 PM IST")
+
+
+def test_embedding_quota_error_becomes_a_clean_error_event(
+    settings: Settings, tmp_path: Path
+) -> None:
+    fake = FakeGenAI()
+    service = make_service(settings, tmp_path, _FailingRetriever(), fake)  # type: ignore[arg-type]
+    result = service.answer("What is paging?")
+    assert result.status == "error" and result.error_code == "daily_limit"
+    assert result.answer.startswith("Daily limit reached (embeddings)")
+    assert fake.calls == 0

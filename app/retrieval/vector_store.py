@@ -1,14 +1,17 @@
-"""Persistent ChromaDB vector store with local sentence-transformers embeddings.
+"""Persistent ChromaDB vector store with Gemini embeddings.
 
-Embeddings are computed by us (not by Chroma's built-in embedding function) so
-the model and its pinned revision are fully under our control and nothing is
-sent to a remote embedding API.
+Embeddings are computed by :class:`~app.llm.embeddings.GeminiEmbedder` (batched, cached,
+quota-protected), never by Chroma's built-in embedding function. Each embedding space
+(model + dimension) gets its own collection, so switching models re-indexes cleanly
+instead of mixing incomparable vectors.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
+import re
+import threading
+from collections.abc import Callable, Sequence
+from typing import Protocol
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
@@ -17,62 +20,90 @@ from app.config import Settings
 from app.ingestion.chunker import Chunk
 from app.ingestion.registry import DocumentRegistry
 from app.logging_config import get_logger
-from app.retrieval.models import get_embedder
 from app.ttl_cache import TTLCache, normalize_query
 
 log = get_logger(__name__)
 
-COLLECTION = "chunks"
-_BATCH = 64
+LEGACY_COLLECTIONS = ("chunks",)  # local MiniLM vectors from before the Gemini switch
+_UPSERT_BATCH = 256
+
+
+class Embedder(Protocol):
+    """What the vector store needs from an embedding backend."""
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        """Embed chunks for indexing."""
+        ...
+
+    def embed_query(self, text: str) -> list[float]:
+        """Embed one search query."""
+        ...
+
+
+def collection_name(settings: Settings) -> str:
+    """Chroma collection for the embedding space, e.g. ``chunks-gemini-embedding-001-768``."""
+    raw = f"chunks-{settings.gemini_embedding_model}-{settings.gemini_embedding_dim}"
+    return re.sub(r"[^A-Za-z0-9._-]", "-", raw)[:63].strip("-._")
 
 
 class VectorStore:
     """Chunk embeddings in a persistent Chroma collection (cosine distance)."""
 
-    def __init__(self, settings: Settings, embedder: Any | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        embedder: Embedder | None = None,
+        embedder_factory: Callable[[], Embedder] | None = None,
+    ) -> None:
         self.settings = settings
         settings.chroma_dir.mkdir(parents=True, exist_ok=True)
         self._client = chromadb.PersistentClient(
             path=str(settings.chroma_dir),
             settings=ChromaSettings(anonymized_telemetry=False, allow_reset=False),
         )
+        self._drop_legacy_collections()
         self._collection = self._client.get_or_create_collection(
-            COLLECTION, metadata={"hnsw:space": "cosine"}
+            collection_name(settings), metadata={"hnsw:space": "cosine"}
         )
         self._embedder = embedder
-        # Repeated questions skip the embedding forward pass entirely.
+        self._factory = embedder_factory
+        self._embedder_lock = threading.Lock()
+        # In-memory layer in front of the persistent embedding cache: no SQLite round trip
+        # for a question asked again in this process.
         self._query_cache: TTLCache[list[float]] = TTLCache(maxsize=512, ttl_seconds=24 * 3600)
 
-    @property
-    def embedder(self) -> Any:
-        """The embedding model (loaded lazily on first use)."""
-        if self._embedder is None:
-            s = self.settings
-            self._embedder = get_embedder(s.embedding_model, s.embedding_model_revision)
-        return self._embedder
+    def _drop_legacy_collections(self) -> None:
+        existing = {getattr(c, "name", c) for c in self._client.list_collections()}
+        for name in LEGACY_COLLECTIONS:
+            if name in existing:
+                self._client.delete_collection(name)
+                log.info("legacy_collection_dropped", name=name)
 
-    def _embed(self, texts: Sequence[str]) -> list[list[float]]:
-        vectors = self.embedder.encode(
-            list(texts),
-            batch_size=32,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
-        return [list(map(float, v)) for v in vectors]
+    @property
+    def embedder(self) -> Embedder:
+        """The embedding backend (created on first use, so the app starts without a key)."""
+        with self._embedder_lock:
+            if self._embedder is None:
+                if self._factory is None:
+                    raise RuntimeError("VectorStore has no embedder")
+                self._embedder = self._factory()
+            return self._embedder
 
     def embed_query(self, query: str) -> list[float]:
         """Embedding of a search query (cached by normalised text)."""
         key = normalize_query(query)
-        return self._query_cache.get_or_set(key, lambda: self._embed([query])[0])
+        return self._query_cache.get_or_set(key, lambda: self.embedder.embed_query(query))
 
     def add_chunks(self, chunks: Sequence[Chunk]) -> None:
         """Embed and upsert chunks (idempotent: chunk ids are deterministic)."""
-        for start in range(0, len(chunks), _BATCH):
-            batch = chunks[start : start + _BATCH]
+        if not chunks:
+            return
+        vectors = self.embedder.embed_documents([c.text for c in chunks])
+        for start in range(0, len(chunks), _UPSERT_BATCH):
+            batch = chunks[start : start + _UPSERT_BATCH]
             self._collection.upsert(
                 ids=[c.chunk_id for c in batch],
-                embeddings=self._embed([c.text for c in batch]),  # type: ignore[arg-type]
+                embeddings=vectors[start : start + _UPSERT_BATCH],  # type: ignore[arg-type]
                 documents=[c.text for c in batch],
                 metadatas=[c.metadata() for c in batch],
             )
@@ -92,6 +123,20 @@ class VectorStore:
         distances = (result.get("distances") or [[]])[0]
         return [(cid, 1.0 - float(d)) for cid, d in zip(ids, distances, strict=True)]
 
+    def similarities(self, query: str, chunk_ids: Sequence[str]) -> dict[str, float]:
+        """Cosine similarity between ``query`` and each stored chunk (vectors are unit length)."""
+        if not chunk_ids:
+            return {}
+        q = self.embed_query(query)
+        got = self._collection.get(ids=list(chunk_ids), include=["embeddings"])
+        embeddings = got.get("embeddings")
+        if embeddings is None:
+            return {}
+        return {
+            cid: float(sum(a * b for a, b in zip(q, vec, strict=True)))
+            for cid, vec in zip(got["ids"], embeddings, strict=True)
+        }
+
     def count(self) -> int:
         """Number of stored vectors."""
         return int(self._collection.count())
@@ -99,8 +144,9 @@ class VectorStore:
     def sync_from_registry(self, registry: DocumentRegistry) -> int:
         """Embed any chunks present in SQLite but missing from Chroma. Returns how many.
 
-        Self-healing: covers a crash between indexing and registering, or a deleted
-        Chroma directory, without re-reading any PDF.
+        Self-healing: covers a crash between indexing and registering, a deleted Chroma
+        directory, or a new embedding model, without re-reading any PDF. The persistent
+        embedding cache makes this free for chunks embedded before.
         """
         if self.count() >= registry.count_chunks():
             return 0

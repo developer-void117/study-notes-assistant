@@ -32,7 +32,7 @@ services:
       - notes-data:/app/data   # vectors, SQLite (counter, cache, registry), uploads
     expose:
       - "8000"                 # internal only: reachable by the UI, not from the internet
-    mem_limit: 3g
+    mem_limit: 1g
 
   ui:
     <<: *hardening

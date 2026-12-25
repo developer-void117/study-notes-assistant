@@ -139,9 +139,27 @@ def _text(response: Any) -> str:
         return ""
 
 
-# --------------------------------------------------------------------------- client
-class GeminiClient(LLMClient):
-    """Gemini client with quota protection, timeouts and bounded retries."""
+# --------------------------------------------------------------------------- shared base
+def make_sdk_client(settings: Settings) -> Any:
+    """Create the ``google-genai`` client with a timeout on every call.
+
+    Raises:
+        LLMNotConfiguredError: no real GEMINI_API_KEY in the settings.
+    """
+    key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
+    if key.strip() in PLACEHOLDER_KEYS:
+        raise LLMNotConfiguredError("GEMINI_API_KEY is not set")
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=key,
+        http_options=types.HttpOptions(timeout=int(settings.gemini_timeout_seconds * 1000)),
+    )
+
+
+class GeminiBase:
+    """SDK client + quota guard + the 429/backoff policy shared by generation and embeddings."""
 
     def __init__(
         self,
@@ -153,25 +171,57 @@ class GeminiClient(LLMClient):
         max_retries: int | None = None,
     ) -> None:
         self.settings = settings
-        self.model = settings.gemini_model.strip()
         self.guard = guard
         self._sleep = sleep
         self._jitter = jitter
         self.max_retries = settings.gemini_max_retries if max_retries is None else max_retries
+        self._client = sdk_client if sdk_client is not None else make_sdk_client(settings)
+
+    def _backoff(self, attempt: int, error: LLMError) -> float:
+        base = 2.0**attempt  # 1, 2, 4 ...
+        delay = max(base, error.retry_after or 0.0) + self._jitter()
+        return min(delay, _MAX_BACKOFF_SECONDS)
+
+    def _handle_failure(self, exc: Exception, attempt: int) -> None:
+        """Raise a terminal error, or sleep before the next retry."""
+        error, retryable = classify_error(exc)
+        log.warning(
+            "gemini_call_failed",
+            kind=type(self).__name__,
+            error_code=error.code,
+            detail=str(error)[:300],
+            attempt=attempt + 1,
+            retryable=retryable,
+        )
+        if isinstance(error, LLMQuotaExhaustedError):
+            self.guard.counter.mark_exhausted()
+            raise LLMQuotaExhaustedError(self.guard.counter.limit_message()) from exc
+        if not retryable or attempt >= self.max_retries:
+            raise error from exc
+        delay = self._backoff(attempt, error)
+        if error.retry_after and error.retry_after > _MAX_BACKOFF_SECONDS:
+            raise error from exc  # Google wants us to wait too long: fail fast, cleanly
+        log.info("gemini_retry_scheduled", seconds=round(delay, 2), attempt=attempt + 1)
+        self._sleep(delay)
+
+
+# --------------------------------------------------------------------------- client
+class GeminiClient(GeminiBase, LLMClient):
+    """Gemini client with quota protection, timeouts and bounded retries."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        guard: QuotaGuard,
+        sdk_client: Any | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        jitter: Callable[[], float] = random.random,
+        max_retries: int | None = None,
+    ) -> None:
+        self.model = settings.gemini_model.strip()
         if self.model in PLACEHOLDER_MODELS:
             raise LLMNotConfiguredError("GEMINI_MODEL is not set")
-        if sdk_client is None:
-            key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
-            if key.strip() in PLACEHOLDER_KEYS:
-                raise LLMNotConfiguredError("GEMINI_API_KEY is not set")
-            from google import genai
-            from google.genai import types
-
-            sdk_client = genai.Client(
-                api_key=key,
-                http_options=types.HttpOptions(timeout=int(settings.gemini_timeout_seconds * 1000)),
-            )
-        self._client = sdk_client
+        super().__init__(settings, guard, sdk_client, sleep, jitter, max_retries)
 
     # -- config
     def _config(self, system: str) -> Any:
@@ -193,37 +243,11 @@ class GeminiClient(LLMClient):
         """Rough upper bound for the TPM bucket (~4 chars/token + max output)."""
         return (len(system) + len(prompt)) // 4 + self.settings.gemini_max_output_tokens
 
-    def _backoff(self, attempt: int, error: LLMError) -> float:
-        base = 2.0**attempt  # 1, 2, 4 ...
-        delay = max(base, error.retry_after or 0.0) + self._jitter()
-        return min(delay, _MAX_BACKOFF_SECONDS)
-
     def _attempts(self, estimate: int) -> Iterator[int]:
         """Yield attempt numbers; the guard runs before each (retries cost quota too)."""
         for attempt in range(self.max_retries + 1):
             self.guard.before_request(estimate)
             yield attempt
-
-    def _handle_failure(self, exc: Exception, attempt: int) -> None:
-        """Raise a terminal error, or sleep before the next retry."""
-        error, retryable = classify_error(exc)
-        log.warning(
-            "gemini_call_failed",
-            error_code=error.code,
-            detail=str(error)[:300],
-            attempt=attempt + 1,
-            retryable=retryable,
-        )
-        if isinstance(error, LLMQuotaExhaustedError):
-            self.guard.counter.mark_exhausted()
-            raise LLMQuotaExhaustedError(self.guard.counter.limit_message()) from exc
-        if not retryable or attempt >= self.max_retries:
-            raise error from exc
-        delay = self._backoff(attempt, error)
-        if error.retry_after and error.retry_after > _MAX_BACKOFF_SECONDS:
-            raise error from exc  # Google wants us to wait too long: fail fast, cleanly
-        log.info("gemini_retry_scheduled", seconds=round(delay, 2), attempt=attempt + 1)
-        self._sleep(delay)
 
     def _record(self, estimate: int, usage: LLMUsage, started: float, finish: str | None) -> None:
         self.guard.after_response(

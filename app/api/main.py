@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -38,6 +37,7 @@ from app.api.security import (
 from app.config import Settings, get_settings
 from app.container import Container
 from app.ingestion.loader import FileTooLargeError, IngestionError
+from app.llm.base import LLMError, LLMQuotaExhaustedError, LLMRateLimitError
 from app.logging_config import configure_logging, get_logger
 
 log = get_logger(__name__)
@@ -45,15 +45,6 @@ log = get_logger(__name__)
 VERSION = "1.0.0"
 NDJSON = "application/x-ndjson"
 _JSON_BODY_LIMIT = 64 * 1024  # /ask and everything else
-
-
-def _warm_up(container: Container) -> None:
-    """Load ML models in the background so the first question is not slow."""
-    try:
-        container.retriever.search("warm up")
-        log.info("models_warmed_up")
-    except Exception as exc:  # warm-up must never crash the server
-        log.warning("warm_up_failed", error=repr(exc))
 
 
 def create_app(settings: Settings | None = None, container: Container | None = None) -> FastAPI:
@@ -65,9 +56,12 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if settings.warmup_models:
-            threading.Thread(target=_warm_up, args=(container,), daemon=True).start()
-        log.info("api_started", version=VERSION, model=settings.gemini_model)
+        log.info(
+            "api_started",
+            version=VERSION,
+            model=settings.gemini_model,
+            embedding_model=settings.gemini_embedding_model,
+        )
         yield
 
     app = FastAPI(
@@ -81,7 +75,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     app.state.settings = settings
     app.state.container = container
     app.state.limiter = limiter
-    app.state.ingest_lock = asyncio.Lock()  # one ingest at a time: CPU-heavy embedding
+    app.state.ingest_lock = asyncio.Lock()  # one ingest at a time: shares the embed quota
 
     # Middleware order: the last added runs first (outermost).
     app.middleware("http")(security_headers_middleware)
@@ -152,6 +146,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     async def usage() -> UsageResponse:
         """Today's Gemini usage, cache hits and the reset time (IST)."""
         snap = await run_in_threadpool(container.usage_counter.snapshot)
+        embed = await run_in_threadpool(container.embed_counter.snapshot)
         return UsageResponse(
             model=settings.gemini_model,
             day=snap.day,
@@ -165,6 +160,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             reset_at_display=snap.reset_at_display,
             rpm_limit=settings.gemini_rpm,
             tpm_limit=settings.gemini_tpm,
+            embedding_model=settings.gemini_embedding_model,
+            embed_requests_used=embed.requests_used,
+            embed_requests_limit=embed.requests_limit,
+            embed_requests_remaining=embed.requests_remaining,
         )
 
     @app.get("/documents", response_model=list[DocumentOut], dependencies=auth, tags=["notes"])
@@ -214,6 +213,27 @@ def _register_error_handlers(app: FastAPI) -> None:
     async def ingestion_error(_: Request, exc: IngestionError) -> JSONResponse:
         log.info("ingest_rejected", reason=type(exc).__name__)
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    @app.exception_handler(LLMError)
+    async def llm_error(request: Request, exc: LLMError) -> JSONResponse:
+        # Raised outside /ask's own handling, i.e. by embeddings during /ingest.
+        log.warning("llm_error", path=request.url.path, error_code=exc.code, detail=str(exc)[:300])
+        if isinstance(exc, LLMQuotaExhaustedError):
+            container: Container = request.app.state.container
+            retry = _retry_after(container, "daily_limit", None)
+            return JSONResponse(
+                status_code=429,
+                content={"detail": str(exc), "answer": str(exc)},
+                headers={"Retry-After": str(retry)},
+            )
+        if isinstance(exc, LLMRateLimitError):
+            retry = _retry_after(request.app.state.container, "llm_rate_limited", exc.retry_after)
+            return JSONResponse(
+                status_code=429,
+                content={"detail": exc.user_message},
+                headers={"Retry-After": str(retry)},
+            )
+        return JSONResponse(status_code=503, content={"detail": exc.user_message})
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

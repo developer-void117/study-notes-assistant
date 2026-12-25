@@ -1,8 +1,12 @@
-"""Test doubles: a fake Gemini SDK and a fake retriever. CI never calls the real API."""
+"""Test doubles: a fake Gemini SDK (generation + embeddings), a fake embedder and a fake
+retriever. CI never calls the real API."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import hashlib
+import math
+import re
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,7 +14,7 @@ from google.genai import errors
 
 from app.ingestion.chunker import Chunk
 from app.retrieval.models import RankedChunk
-from app.retrieval.reranker import RetrievalResult
+from app.retrieval.retriever import RetrievalResult
 
 
 def api_error(
@@ -63,9 +67,65 @@ class FakeResponse:
         return [_Candidate(_Reason(self.finish))] if self.finish else []
 
 
+def fake_vector(text: str, dim: int = 64) -> list[float]:
+    """Deterministic unit vector from a text's words (hashed bag of words).
+
+    Texts sharing words get a high cosine similarity, unrelated texts a low one, which is
+    enough to exercise vector search without any model or API.
+    """
+    vec = [0.0] * dim
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        if len(word) <= 2:
+            continue
+        bucket = int(hashlib.sha256(word.encode()).hexdigest(), 16) % dim
+        vec[bucket] += 1.0
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / norm for x in vec]
+
+
+class FakeEmbedder:
+    """Stands in for ``GeminiEmbedder`` in vector-store / retrieval tests."""
+
+    def __init__(self) -> None:
+        self.document_calls = 0
+        self.query_calls = 0
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        self.document_calls += 1
+        return [fake_vector(t) for t in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        self.query_calls += 1
+        return fake_vector(text)
+
+
+@dataclass
+class _Embedding:
+    values: list[float]
+
+
+@dataclass
+class _EmbedResponse:
+    embeddings: list[_Embedding]
+
+
 class _Models:
     def __init__(self, owner: FakeGenAI) -> None:
         self.owner = owner
+
+    def embed_content(self, *, model: str, contents: list[str], config: Any) -> _EmbedResponse:
+        owner = self.owner
+        owner.embed_calls += 1
+        owner.embed_batches.append(list(contents))
+        owner.last_embed_config = config
+        if owner.embed_script:
+            outcome = owner.embed_script.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if isinstance(outcome, int):  # return this many vectors (count-mismatch tests)
+                return _EmbedResponse([_Embedding([1.0, 0.0]) for _ in range(outcome)])
+        # Deliberately NOT unit length: the embedder must normalise (like Gemini at 768-d).
+        return _EmbedResponse([_Embedding([2.0 * x for x in fake_vector(t)]) for t in contents])
 
     def _next(self) -> Any:
         self.owner.calls += 1
@@ -102,11 +162,15 @@ class FakeGenAI:
         self.calls = 0
         self.last_prompt: str | None = None
         self.last_config: Any = None
+        self.embed_script: list[Any] = []
+        self.embed_calls = 0
+        self.embed_batches: list[list[str]] = []
+        self.last_embed_config: Any = None
         self.models = _Models(self)
 
 
-def ranked(text: str, page: int = 1, score: float = 5.0, cid: str = "c1") -> RankedChunk:
-    """A reranked chunk for service tests."""
+def ranked(text: str, page: int = 1, score: float = 0.8, cid: str = "c1") -> RankedChunk:
+    """A retrieved chunk (``score`` = cosine similarity) for service tests."""
     return RankedChunk(Chunk(cid, "d" * 64, "notes.pdf", page, 0, text, 10), score, 0.03, 1, 1)
 
 

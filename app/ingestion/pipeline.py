@@ -76,11 +76,9 @@ class IngestionPipeline:
 
     @property
     def count_tokens(self) -> TokenCounter:
-        """Token counter, loaded lazily (the tokenizer download happens on first use)."""
+        """Token counter used for chunking."""
         if self._token_counter is None:
-            self._token_counter = get_token_counter(
-                self.settings.embedding_model, self.settings.embedding_model_revision
-            )
+            self._token_counter = get_token_counter()
         return self._token_counter
 
     def ingest_bytes(self, data: bytes, filename: str) -> IngestResult:

@@ -56,8 +56,6 @@ NOISY_LOGGER_PREFIXES: tuple[str, ...] = (
     "huggingface_hub",
     "filelock",
     "chromadb",
-    "sentence_transformers",
-    "transformers",
 )
 
 

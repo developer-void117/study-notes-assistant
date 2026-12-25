@@ -75,13 +75,28 @@ class Settings(BaseSettings):
     # --- Storage ---
     data_dir: Path = Field(default=PROJECT_ROOT / "data")
 
-    # --- Models (run locally) ---
-    # Pinned to exact Hugging Face commits (supply chain: a changed/compromised model repo
-    # must not be pulled silently; BUG-004). Update deliberately, like a dependency bump.
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
-    embedding_model_revision: str = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    reranker_model_revision: str = "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+    # --- Gemini embeddings (separate free-tier quota from generation) ---
+    gemini_embedding_model: str = Field(
+        default="gemini-embedding-001",
+        description=(
+            "Must accept many texts per request (gemini-embedding-2 merges a list into ONE "
+            "vector, so it would cost one request per chunk)."
+        ),
+    )
+    gemini_embedding_dim: int = Field(
+        default=768, ge=128, le=3072, description="output_dimensionality (vectors normalised)."
+    )
+    gemini_embed_rpm: int = Field(default=80, ge=1, description="Embedding requests per minute.")
+    gemini_embed_tpm: int = Field(default=24_000, ge=1000, description="Embedding tokens/minute.")
+    gemini_embed_rpd: int = Field(default=800, ge=1, description="Embedding requests per day.")
+    gemini_embed_batch_size: int = Field(
+        default=100, ge=1, le=100, description="Max texts per embedding request."
+    )
+    gemini_embed_max_wait_seconds: float = Field(
+        default=180.0,
+        ge=0,
+        description="Longest ingestion waits for embedding RPM/TPM room per batch.",
+    )
 
     # --- Chunking / retrieval ---
     chunk_size_tokens: int = Field(default=500, ge=50, le=2000)
@@ -90,13 +105,18 @@ class Settings(BaseSettings):
         default=5, ge=1, description="Drop tiny fragments (page numbers, stray headers)."
     )
     retrieval_top_k: int = Field(default=20, ge=1, le=200)
-    rerank_top_k: int = Field(default=5, ge=1, le=20)
-    rerank_score_threshold: float = Field(
-        default=-7.5,
+    context_top_k: int = Field(
+        default=5, ge=1, le=20, description="Chunks sent to Gemini per question."
+    )
+    relevance_threshold: float = Field(
+        default=0.56,
+        ge=-1.0,
+        le=1.0,
         description=(
-            "Below this top cross-encoder logit -> 'Not found in your notes'. -7.5 is the midpoint "
-            "of the gap measured by eval/run_eval.py: answerable >= -5.4, off-topic <= -9.6 "
-            "(BUG-013). Re-tune with the eval's threshold sweep on your own notes."
+            "Below this best cosine similarity (question vs. chunk embedding) -> 'Not found in "
+            "your notes', without calling the LLM. 0.56 sits in the measured gap: off-topic "
+            "<= 0.553, answerable >= 0.581 (BUG-019). Re-tune with eval/run_eval.py "
+            "--with-embeddings on your own notes."
         ),
     )
     rrf_k: int = Field(default=60, ge=1, description="Reciprocal rank fusion constant.")
@@ -118,7 +138,6 @@ class Settings(BaseSettings):
     ui_request_timeout_seconds: float = Field(default=120.0, gt=0)
 
     # --- Server ---
-    warmup_models: bool = Field(default=True, description="Load ML models at API startup.")
     enable_api_docs: bool = Field(default=False, description="Expose /docs (keep off in prod).")
 
     # --- Logging ---
@@ -136,8 +155,8 @@ class Settings(BaseSettings):
         """Reject combinations that would silently break the pipeline."""
         if self.chunk_overlap_tokens >= self.chunk_size_tokens:
             raise ValueError("CHUNK_OVERLAP_TOKENS must be smaller than CHUNK_SIZE_TOKENS")
-        if self.rerank_top_k > self.retrieval_top_k:
-            raise ValueError("RERANK_TOP_K must be <= RETRIEVAL_TOP_K")
+        if self.context_top_k > self.retrieval_top_k:
+            raise ValueError("CONTEXT_TOP_K must be <= RETRIEVAL_TOP_K")
         return self
 
     # Derived paths: everything runtime lives under data_dir (gitignored).
@@ -153,8 +172,13 @@ class Settings(BaseSettings):
 
     @property
     def sqlite_path(self) -> Path:
-        """SQLite file for the daily counter, answer cache and ingest registry."""
+        """SQLite file for the daily counter, caches (answers, embeddings) and the registry."""
         return self.data_dir / "app.sqlite3"
+
+    @property
+    def embed_usage_path(self) -> Path:
+        """SQLite file for the embedding requests-per-day counter (separate quota)."""
+        return self.data_dir / "embed_usage.sqlite3"
 
     @property
     def max_upload_bytes(self) -> int:

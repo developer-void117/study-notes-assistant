@@ -155,8 +155,10 @@ class DailyRequestCounter:
         reset_tz: str = "America/Los_Angeles",
         display_tz: str = "Asia/Kolkata",
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        label: str = "Daily limit reached",
     ) -> None:
         self.db_path = db_path
+        self.label = label
         self.limit = limit
         self.reset_tz = ZoneInfo(reset_tz)
         self.display_tz = ZoneInfo(display_tz)
@@ -194,7 +196,7 @@ class DailyRequestCounter:
 
     def limit_message(self) -> str:
         """The user-facing message when the daily limit is reached."""
-        return f"Daily limit reached, resets at {self.reset_display()}."
+        return f"{self.label}, resets at {self.reset_display()}."
 
     # -- mutations
     def try_consume(self) -> int:
@@ -278,15 +280,17 @@ class QuotaGuard:
         self.counter = counter
         self.max_wait = max_wait
 
-    def before_request(self, estimated_tokens: int) -> None:
+    def before_request(self, estimated_tokens: int, max_wait: float | None = None) -> None:
         """Wait for RPM/TPM room, then count the request against today's quota.
+
+        ``max_wait`` overrides the guard's default (ingestion may wait longer than a question).
 
         Raises:
             LLMQuotaExhaustedError, LLMRateLimitError
         """
         if self.counter.is_exhausted():  # cheap check first: never wait for a doomed call
             raise LLMQuotaExhaustedError(self.counter.limit_message())
-        self.limiter.acquire(estimated_tokens, self.max_wait)
+        self.limiter.acquire(estimated_tokens, self.max_wait if max_wait is None else max_wait)
         self.counter.try_consume()
 
     def after_response(self, estimated_tokens: int, prompt_tokens: int, output_tokens: int) -> None:

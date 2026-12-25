@@ -103,6 +103,10 @@ class UsageResponse(BaseModel):
     reset_at_display: str
     rpm_limit: int
     tpm_limit: int
+    embedding_model: str
+    embed_requests_used: int
+    embed_requests_limit: int
+    embed_requests_remaining: int
 
 
 class HealthResponse(BaseModel):

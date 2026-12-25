@@ -1,16 +1,19 @@
 """Evaluate retrieval (and optionally answers) on the sample corpus.
 
-Default: retrieval only, NO Gemini calls. Reports hit-rate@5 and MRR for four
-strategies (vector only, BM25 only, hybrid RRF, hybrid + rerank) plus the
-not-found gate on out-of-scope questions, and saves a results table.
+Default: NO Gemini calls at all. Reports hit-rate@5 and MRR for BM25 (the only
+retriever that needs no API) and saves a results table.
 
-    python eval/run_eval.py                    # retrieval only (free)
-    python eval/run_eval.py --limit 5          # first 5 questions
-    python eval/run_eval.py --with-llm --limit 3   # also call Gemini, throttled
+    python eval/run_eval.py                        # BM25 only (free, offline)
+    python eval/run_eval.py --with-embeddings      # + vector / hybrid / relevance gate
+    python eval/run_eval.py --with-llm --limit 3   # + Gemini answers, throttled
 
-The eval builds the sample PDFs into a TEMPORARY data directory, so your own
-notes are never touched. With --with-llm the real daily counter is used, so
-eval requests count against (and respect) your Gemini daily limit.
+--with-embeddings uses Gemini embeddings (~4 requests for the corpus + 1 per question)
+and the app's persistent embedding cache, so re-runs cost nothing. It reports the four
+strategies, the not-found gate on out-of-scope questions and a threshold sweep.
+
+The eval builds the sample PDFs into a TEMPORARY data directory, so your own notes are
+never touched. Gemini calls go through the REAL daily counters, so eval requests count
+against (and respect) your daily limits.
 """
 
 from __future__ import annotations
@@ -30,12 +33,15 @@ sys.path.insert(0, str(ROOT))
 
 from app.config import Settings, get_settings  # noqa: E402
 from app.container import Container  # noqa: E402
+from app.ingestion.pipeline import IngestionPipeline  # noqa: E402
+from app.llm.embeddings import EmbeddingCache  # noqa: E402
 from app.llm.limiter import DailyRequestCounter  # noqa: E402
 from app.logging_config import configure_logging  # noqa: E402
 from scripts.make_sample_pdf import build_all  # noqa: E402
 
 EVAL_DIR = ROOT / "eval"
 K = 5
+THRESHOLDS = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80)
 
 
 @dataclass
@@ -73,16 +79,40 @@ def score(ranks: Sequence[int | None]) -> tuple[float, float]:
     return hit_rate, mrr
 
 
-def build_container(settings: Settings, data_dir: Path) -> Container:
-    """Container on an isolated data dir with the sample corpus ingested."""
+def build_container(
+    settings: Settings, data_dir: Path, *, embeddings: bool, real_counters: bool = True
+) -> Container:
+    """Container on an isolated data dir with the sample corpus ingested.
+
+    ``embeddings=False`` indexes BM25 only (no API). With embeddings, the app's real
+    embedding cache and daily counter are used (``real_counters``) so the eval is cheap
+    and never exceeds today's quota.
+    """
     eval_settings = settings.model_copy(update={"data_dir": data_dir})
     container = Container(eval_settings)
+    eval_settings.ensure_dirs()
+    if not embeddings:
+        container.__dict__["pipeline"] = IngestionPipeline(
+            eval_settings, container.registry, indexers=[]
+        )
+    elif real_counters:
+        settings.ensure_dirs()
+        container.__dict__["embedding_cache"] = EmbeddingCache(settings.sqlite_path)
+        container.__dict__["embed_counter"] = DailyRequestCounter(
+            settings.embed_usage_path,
+            settings.gemini_embed_rpd,
+            settings.gemini_reset_timezone,
+            settings.display_timezone,
+            label="Daily limit reached (embeddings)",
+        )
     for pdf in build_all(data_dir / "samples"):
         container.pipeline.ingest_path(pdf)
     return container
 
 
-def retrieval_strategies(container: Container) -> dict[str, Callable[[str], list[tuple[str, int]]]]:
+def retrieval_strategies(
+    container: Container, *, embeddings: bool
+) -> dict[str, Callable[[str], list[tuple[str, int]]]]:
     """Each strategy returns the top-K (file, page) list for a question."""
     reg, s = container.registry, container.settings
 
@@ -90,15 +120,17 @@ def retrieval_strategies(container: Container) -> dict[str, Callable[[str], list
         chunks = reg.get_chunks(list(ids))
         return [(chunks[i].source, chunks[i].page) for i in ids if i in chunks]
 
+    bm25: dict[str, Callable[[str], list[tuple[str, int]]]] = {
+        "BM25 only": lambda q: pages([c for c, _ in container.bm25.search(q, K)]),
+    }
+    if not embeddings:
+        return bm25
     hybrid = container.retriever.hybrid
     return {
         "vector only": lambda q: pages([c for c, _ in container.vector_store.search(q, K)]),
-        "BM25 only": lambda q: pages([c for c, _ in container.bm25.search(q, K)]),
+        **bm25,
         "hybrid (RRF)": lambda q: [
             (c.chunk.source, c.chunk.page) for c in hybrid.retrieve(q, s.retrieval_top_k)[:K]
-        ],
-        "hybrid + rerank": lambda q: [
-            (r.chunk.source, r.chunk.page) for r in container.retriever.search(q).chunks[:K]
         ],
     }
 
@@ -147,8 +179,10 @@ def write_report(
         f"- Questions: {n} (corpus: `eval/corpus/`, 2 PDFs, 9 pages)",
         f"- Chunking: {settings.chunk_size_tokens} tokens / "
         f"{settings.chunk_overlap_tokens} overlap;"
-        f" candidates: {settings.retrieval_top_k}; reranked top {settings.rerank_top_k}",
-        f"- Models: `{settings.embedding_model}`, `{settings.reranker_model}` (local)",
+        f" candidates: {settings.retrieval_top_k}; context top {settings.context_top_k}",
+        f"- Embeddings: `{settings.gemini_embedding_model}` ({settings.gemini_embedding_dim}-d)"
+        if per_question
+        else "- Embeddings: not used (offline run; add --with-embeddings)",
         "",
         f"## Retrieval (hit = expected file AND page in the top {K})",
         "",
@@ -156,39 +190,42 @@ def write_report(
         "|---|---|---|",
     ]
     lines += [f"| {name} | {hit:.2f} | {mrr:.3f} |" for name, (hit, mrr) in table.items()]
-    passing = sum(r["top_score"] >= settings.rerank_score_threshold for r in per_question)
+    if not per_question:
+        return "\n".join(lines) + "\n"
+    threshold = settings.relevance_threshold
+    passing = sum(r["top_score"] >= threshold for r in per_question)
     lines += [
         "",
         "## Not-found gate",
         "",
         f"Answerable questions that pass the gate (are sent to the LLM): **{passing}/{n}** "
-        f"at threshold {settings.rerank_score_threshold}. A miss here means a wrong "
+        f"at similarity threshold {threshold}. A miss here means a wrong "
         '"Not found in your notes" even though retrieval found the page (BUG-013).',
         "",
-        "Threshold sweep (top rerank logit):",
+        "Threshold sweep (best cosine similarity of the retrieved chunks):",
         "",
         "| Threshold | Answerable passed | Out-of-scope blocked |",
         "|---|---|---|",
     ]
-    for t in (-10.0, -9.0, -8.0, -7.5, -7.0, -6.0, -5.0, -3.0, 0.0):
+    for t in sorted({*THRESHOLDS, threshold}):
         ok = sum(r["top_score"] >= t for r in per_question)
         blocked = sum(r["top_score"] < t for r in negatives)
-        lines.append(f"| {t:+.1f} | {ok}/{n} | {blocked}/{len(negatives)} |")
+        lines.append(f"| {t:.2f} | {ok}/{n} | {blocked}/{len(negatives)} |")
     lines += ["", "### Out-of-scope questions", ""]
     correct = sum(not r["passes"] for r in negatives)
     lines.append(
         f'{correct}/{len(negatives)} correctly answered "Not found in your notes" '
-        f"(threshold {settings.rerank_score_threshold})."
+        f"(threshold {threshold})."
     )
-    lines += ["", "| Question | Top rerank score | Gate |", "|---|---|---|"]
+    lines += ["", "| Question | Best similarity | Gate |", "|---|---|---|"]
     lines += [
-        f"| {r['question']} | {r['top_score']:+.2f} | {'LEAK' if r['passes'] else 'not found'} |"
+        f"| {r['question']} | {r['top_score']:.3f} | {'LEAK' if r['passes'] else 'not found'} |"
         for r in negatives
     ]
-    lines += ["", "## Per question (hybrid + rerank)", "", "| # | Expected | Rank | Top score |"]
+    lines += ["", "## Per question (hybrid, as served)", "", "| # | Expected | Rank | Similarity |"]
     lines.append("|---|---|---|---|")
     lines += [
-        f"| {r['id']} | {r['expected']} | {r['rank'] or 'miss'} | {r['top_score']:+.2f} |"
+        f"| {r['id']} | {r['expected']} | {r['rank'] or 'miss'} | {r['top_score']:.3f} |"
         for r in per_question
     ]
     if llm_rows:
@@ -205,7 +242,14 @@ def write_report(
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description="Evaluate retrieval / answers.")
-    parser.add_argument("--with-llm", action="store_true", help="also call Gemini (throttled)")
+    parser.add_argument(
+        "--with-embeddings",
+        action="store_true",
+        help="vector + hybrid retrieval and the relevance gate (Gemini embeddings, cached)",
+    )
+    parser.add_argument(
+        "--with-llm", action="store_true", help="also generate answers (implies embeddings)"
+    )
     parser.add_argument("--limit", type=int, default=None, help="max number of questions")
     parser.add_argument("--out", type=Path, default=EVAL_DIR / "results")
     args = parser.parse_args(argv)
@@ -219,16 +263,19 @@ def main(argv: list[str] | None = None) -> int:
     # ignore_cleanup_errors: on Windows Chroma keeps its SQLite file open, so deleting the
     # temp dir fails with WinError 32 (BUG-012). A leftover temp folder is harmless.
     with tempfile.TemporaryDirectory(prefix="sna-eval-", ignore_cleanup_errors=True) as tmp:
-        print("Building and ingesting the sample corpus (local models, no Gemini)...")
-        container = build_container(settings, Path(tmp))
+        embeddings = args.with_embeddings or args.with_llm
+        mode = "Gemini embeddings, cached" if embeddings else "offline, BM25 only"
+        print(f"Building and ingesting the sample corpus ({mode})...")
+        container = build_container(settings, Path(tmp), embeddings=embeddings)
 
         table: dict[str, tuple[float, float]] = {}
-        for name, strategy in retrieval_strategies(container).items():
+        for name, strategy in retrieval_strategies(container, embeddings=embeddings).items():
             table[name] = score([rank_of(strategy(q.question), q) for q in questions])
             print(f"  {name:16} hit@{K}={table[name][0]:.2f}  MRR={table[name][1]:.3f}")
 
-        per_question = []
-        for q in questions:
+        per_question: list[dict] = []
+        neg_rows: list[dict] = []
+        for q in questions if embeddings else []:
             result = container.retriever.search(q.question)
             hits = [(r.chunk.source, r.chunk.page) for r in result.chunks]
             per_question.append(
@@ -240,14 +287,13 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
 
-        neg_rows = []
-        for row in negatives:
+        for row in negatives if embeddings else []:
             result = container.retriever.search(row["question"])
             neg_rows.append(
                 {
                     "question": row["question"],
-                    "top_score": result.top_score if result.top_score is not None else -99.0,
-                    "passes": result.passes(settings.rerank_score_threshold),
+                    "top_score": result.top_score if result.top_score is not None else -1.0,
+                    "passes": result.passes(settings.relevance_threshold),
                 }
             )
 

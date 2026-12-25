@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
             tag = " (cached)" if event["cached"] else ""
             print(f"\n\n[{event['status']}{tag} in {event['seconds']}s]")
             for s in event["sources"]:
-                print(f"  [{s['n']}] {s['file']} p.{s['page']} (score {s['score']:+.2f})")
+                print(f"  [{s['n']}] {s['file']} p.{s['page']} (similarity {s['score']:.2f})")
     return exit_code
 
 

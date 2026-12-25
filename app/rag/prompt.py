@@ -5,7 +5,7 @@
 - Any of our delimiter tags appearing *inside* a chunk or the question are
   neutralised, so a malicious PDF cannot close ``</context>`` and inject
   instructions outside the data block.
-- Only the top reranked chunks are included, keeping prompts small (quota).
+- Only the top retrieved chunks are included, keeping prompts small (quota).
 """
 
 from __future__ import annotations

@@ -1,8 +1,8 @@
 """Sentence-aware token chunker (~500 tokens, ~50 overlap), one page at a time.
 
 Design choices:
-- **Tokens are counted with the embedding model's own tokenizer** (MiniLM
-  WordPiece), so "500 tokens" means what the model actually sees.
+- **Tokens are estimated locally** (~4 characters per token, Gemini's documented
+  rule of thumb), so chunking costs no API calls and needs no tokenizer download.
 - **Chunks never cross a page boundary**, so every chunk cites exactly one page.
 - Text is packed sentence by sentence; a sentence longer than the chunk size
   is split on word boundaries. Overlap is made of whole trailing sentences
@@ -11,10 +11,10 @@ Design choices:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 from typing import Any
 
 from app.ingestion.loader import LoadedPDF
@@ -44,21 +44,17 @@ class Chunk:
         return data
 
 
-@lru_cache(maxsize=4)
-def get_token_counter(model_name: str, revision: str) -> TokenCounter:
-    """Return a function counting tokens with ``model_name``'s tokenizer (downloaded once).
+def approx_token_count(text: str) -> int:
+    """Estimated Gemini tokens in ``text`` (~4 characters per token, at least 1 per word)."""
+    stripped = text.strip()
+    if not stripped:
+        return 0
+    return max(len(stripped.split()), math.ceil(len(stripped) / 4))
 
-    ``revision`` must be a pinned commit hash, never a moving branch like ``main``.
-    """
-    from transformers import AutoTokenizer  # heavy import; keep it lazy
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, revision=revision)
-    tokenizer.model_max_length = 10**9  # we only count; silence the >512 warning
-
-    def count(text: str) -> int:
-        return len(tokenizer.encode(text, add_special_tokens=False))
-
-    return count
+def get_token_counter() -> TokenCounter:
+    """The token counter used for chunking."""
+    return approx_token_count
 
 
 def _split_long(text: str, max_tokens: int, count: TokenCounter) -> list[tuple[str, int]]:

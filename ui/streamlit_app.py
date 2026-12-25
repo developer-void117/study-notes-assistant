@@ -225,6 +225,10 @@ def sidebar() -> None:
             col1, col2 = st.columns(2)
             col1.metric("Remaining", usage["requests_remaining"])
             col2.metric("Cache hits", usage["cache_hits"])
+            st.caption(
+                f"Embeddings: {usage['embed_requests_used']} / {usage['embed_requests_limit']}"
+                f" requests · `{usage['embedding_model']}`"
+            )
             st.caption(f"Resets at **{usage['reset_at_display']}** · model `{usage['model']}`")
         except ApiError as err:
             st.caption(f"Usage unavailable: {err}")

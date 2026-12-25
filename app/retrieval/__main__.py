@@ -15,7 +15,7 @@ from app.logging_config import configure_logging
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print the reranked chunks for a question."""
+    """Print the retrieved chunks for a question."""
     parser = argparse.ArgumentParser(prog="python -m app.retrieval", description=__doc__)
     parser.add_argument("question")
     args = parser.parse_args(argv)
@@ -28,11 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     result = container.retriever.search(args.question)
     elapsed = time.perf_counter() - started
 
-    verdict = "ANSWERABLE" if result.passes(settings.rerank_score_threshold) else "NOT FOUND"
-    print(f"\n{verdict} (threshold {settings.rerank_score_threshold}) in {elapsed:.2f}s\n")
+    threshold = settings.relevance_threshold
+    verdict = "ANSWERABLE" if result.passes(threshold) else "NOT FOUND"
+    print(f"\n{verdict} (similarity threshold {threshold}) in {elapsed:.2f}s\n")
     for i, r in enumerate(result.chunks, start=1):
         print(
-            f"{i}. score={r.score:+.2f} rrf={r.rrf_score:.4f} "
+            f"{i}. similarity={r.score:.3f} rrf={r.rrf_score:.4f} "
             f"vec#{r.vector_rank} bm25#{r.bm25_rank}  {r.chunk.source} p.{r.chunk.page}"
         )
         print(f"   {r.chunk.text[:160]}...")

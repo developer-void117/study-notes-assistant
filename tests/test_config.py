@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 
 import pytest
 import structlog
@@ -19,7 +18,8 @@ def test_defaults_match_free_tier_budget() -> None:
     assert (s.gemini_rpm, s.gemini_rpd, s.gemini_tpm) == (8, 200, 200_000)
     assert s.gemini_max_output_tokens == 800
     assert (s.chunk_size_tokens, s.chunk_overlap_tokens) == (500, 50)
-    assert s.rerank_top_k == 5
+    assert s.context_top_k == 5
+    assert s.gemini_embedding_model == "gemini-embedding-001"
 
 
 def test_env_vars_override_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,10 +88,3 @@ def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     assert fake_google_key not in line
     assert fake_aq_key not in line
     logging.getLogger().handlers.clear()
-
-
-def test_hf_models_are_pinned_to_commit_hashes() -> None:
-    """Regression test for BUG-004: models must not track a moving branch like `main`."""
-    s = Settings(_env_file=None)
-    for revision in (s.embedding_model_revision, s.reranker_model_revision):
-        assert re.fullmatch(r"[0-9a-f]{40}", revision), revision

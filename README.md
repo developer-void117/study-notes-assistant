@@ -3,14 +3,13 @@
 Upload your course PDFs, ask questions, and get answers **only from your notes**, with
 citations (file + page) for every claim.
 
-- **Local retrieval:** embeddings and reranking run on your machine (sentence-transformers),
-  so ingesting notes never spends API quota.
-- **Hybrid search:** BM25 keywords + vectors, fused with reciprocal rank fusion, then a
-  cross-encoder reranks the candidates. A score gate answers "Not found in your notes" instead
-  of guessing.
-- **Gemini free tier, protected:** an app-wide RPM/TPM limiter, a persistent daily counter
-  that resets with Google's quota, an answer cache, and 429 handling that respects the
-  server's retry delay.
+- **All AI by Gemini:** `gemini-embedding-001` for search vectors and a Flash-Lite model for
+  answers. No PyTorch or local models, so the whole app uses only ~250 MB of RAM.
+- **Hybrid search:** BM25 keywords + vectors, fused with reciprocal rank fusion. A similarity
+  gate answers "Not found in your notes" instead of guessing, without spending a request.
+- **Gemini free tier, protected:** separate RPM/TPM limiters and persistent daily counters for
+  answers and embeddings (reset with Google's quota), answer and embedding caches, and 429
+  handling that respects the server's retry delay.
 - **Built for the internet:** API-key auth, per-IP rate limits, strict upload validation,
   prompt-injection defences, a hardened container and a CI/CD pipeline.
 
@@ -37,19 +36,19 @@ flowchart LR
     caddy --> ui[Streamlit UI<br/>password gate, cache]
     ui -->|X-API-Key<br/>NDJSON stream| api[FastAPI<br/>auth, rate limits,<br/>validation]
 
-    subgraph ingest [Ingestion: no LLM]
+    subgraph ingest [Ingestion]
         direction TB
         v[validate PDF<br/>magic bytes, size,<br/>pages, encryption] --> h{content hash<br/>seen?}
         h -- new --> c[pypdf extract<br/>~500-token chunks,<br/>50 overlap]
-        c --> e[MiniLM embeddings<br/>local CPU]
+        c --> e[Gemini embeddings<br/>batched, cached,<br/>own quota guard]
     end
 
     subgraph ask [Ask]
         direction TB
         r1[BM25] --> f[RRF fusion]
         r2[Vector search] --> f
-        f --> rr[Cross-encoder<br/>rerank top 5]
-        rr --> g{score >=<br/>threshold?}
+        f --> rr[Top 5 chunks +<br/>cosine similarity]
+        rr --> g{similarity >=<br/>threshold?}
         g -- no --> nf[Not found in<br/>your notes]
         g -- yes --> ac{answer<br/>cache hit?}
         ac -- no --> q[Quota guard<br/>RPM/TPM bucket +<br/>daily counter]
@@ -69,9 +68,9 @@ flowchart LR
 |---|---|---|
 | Config | [app/config.py](app/config.py) | pydantic-settings; the only place `.env` is read. Secrets are `SecretStr`. |
 | Ingestion | [app/ingestion/](app/ingestion/) | Validates, extracts, chunks and registers PDFs; skips unchanged files by SHA-256. |
-| Retrieval | [app/retrieval/](app/retrieval/) | Chroma + BM25 → RRF → cross-encoder; query and result caches. |
-| LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client, limiter, daily counter, answer cache. |
-| RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → rerank → generate pipeline (streamed). |
+| Retrieval | [app/retrieval/](app/retrieval/) | Chroma + BM25 → RRF → top-k with similarity gate; query and result caches. |
+| LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
+| RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
 | API | [app/api/](app/api/) | `/health`, `/ingest`, `/ask`, `/usage`, `/documents`. |
 | UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Upload, chat with streamed answers, sources, usage sidebar. Talks only to the API. |
 | Eval | [eval/](eval/) | 20 labelled questions + 3 out-of-scope ones; hit-rate@5, MRR, gate sweep. |
@@ -84,7 +83,7 @@ You need [uv](https://docs.astral.sh/uv/) (it installs Python 3.11 for you) and 
 ```bash
 git clone https://github.com/developer-void117/study-notes-assistant.git
 cd study-notes-assistant
-make install            # creates .venv with the locked, hashed dependencies (CPU torch)
+make install            # creates .venv with the locked, hashed dependencies
 cp .env.example .env    # Windows: copy .env.example .env
 ```
 
@@ -92,7 +91,7 @@ Without `make` (e.g. Windows):
 
 ```powershell
 uv venv --python 3.11 .venv
-uv pip sync --python .venv\Scripts\python.exe --torch-backend cpu requirements.txt requirements-dev.txt
+uv pip sync --python .venv\Scripts\python.exe requirements.txt requirements-dev.txt
 .venv\Scripts\pre-commit install
 ```
 
@@ -103,10 +102,12 @@ uv pip sync --python .venv\Scripts\python.exe --torch-backend cpu requirements.t
 | `GEMINI_API_KEY` | Your key from AI Studio. |
 | `GEMINI_MODEL` | A Flash or Flash-Lite model **your free tier allows**. Open AI Studio → *Rate limit* and copy a model name listed there (the default `gemini-3.5-flash-lite` was verified on a free-tier key in Dec 2026; `python scripts/check_gemini.py --list-models` shows what your key can call). |
 | `GEMINI_RPM` / `GEMINI_TPM` / `GEMINI_RPD` | ~80% of the numbers on that Rate limit page (the defaults 8 / 200000 / 200 assume 10 / 250k / 250). |
+| `GEMINI_EMBED_RPM` / `_TPM` / `_RPD` | Same for `gemini-embedding-001` (defaults 80 / 24000 / 800 assume 100 / 30k / 1000). |
 | `APP_API_KEY` | `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `UI_PASSWORD` | Optional locally; **required** before going online. |
 
-Then check that the key and model work. This makes exactly **one** tiny request:
+Then check that the key and both models work. This makes **one** tiny answer request and
+**one** embedding request:
 
 ```bash
 python scripts/check_gemini.py              # "OK" or a clear error: invalid key / model not on free tier / quota exhausted
@@ -135,7 +136,7 @@ Command-line equivalents, handy for debugging:
 
 ```bash
 python -m app.ingestion notes/ --list           # ingest a folder, list documents
-python -m app.retrieval "what is a deadlock?"   # retrieval + rerank scores (no Gemini)
+python -m app.retrieval "what is a deadlock?"   # retrieval + similarity scores (1 embedding request)
 python -m app.rag "what is a deadlock?"         # full answer (uses one Gemini request)
 python scripts/make_sample_pdf.py               # sample PDFs from eval/corpus
 ```
@@ -146,10 +147,10 @@ All endpoints except `/health` need the `X-API-Key` header.
 
 | Endpoint | Purpose | Limit (per client IP) |
 |---|---|---|
-| `GET /health` | Liveness + whether models are warm | unlimited |
+| `GET /health` | Liveness | unlimited |
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |
 | `POST /ask` | `{"question": "..."}`; NDJSON stream with `Accept: application/x-ndjson`, else JSON | 10/minute, 200/day |
-| `GET /usage` | Gemini requests used/remaining, cache hits, reset time | default |
+| `GET /usage` | Gemini answer and embedding requests used/remaining, cache hits, reset time | default |
 | `GET /documents` | Ingested documents | default |
 
 ```bash
@@ -161,11 +162,34 @@ Set `ENABLE_API_DOCS=true` to get interactive docs at `/docs` (off by default).
 
 ## Going live
 
-The app needs **~2 GB RAM** (PyTorch + two local models), more than most free PaaS tiers
-(512 MB) give. Recommended: **Oracle Cloud Always Free**, an Ampere A1 VM (the free allowance is 2 OCPU /
-12 GB RAM in total since mid-2026; check Oracle's Always Free page). The CI pipeline builds the image for both `amd64` and `arm64`.
+The app is light (about 250 MB of RAM for API + UI, measured) but it needs a **persistent
+disk** (vectors, SQLite, uploaded PDFs) and **long-running processes** (Streamlit keeps a
+WebSocket open). Serverless hosts such as Vercel or Netlify offer neither, so they don't fit.
 
-1. **Create the VM** (Ubuntu 24.04, Ampere A1, 2 OCPU / 12 GB, the whole free allowance, which is plenty). In the VCN security
+### Option A: your own PC + Cloudflare Tunnel (free, no credit card)
+
+The app runs on your computer; Cloudflare's free `cloudflared` gives it a public HTTPS link
+(no account, no router or firewall changes, your home IP stays hidden). It's online only while
+your PC is on.
+
+```powershell
+winget install --id Cloudflare.cloudflared      # once
+# in .env: UI_PASSWORD=<something strong>  and  TRUST_PROXY_HEADERS=true
+make api                                         # terminal 1
+make ui                                          # terminal 2
+cloudflared tunnel --url http://localhost:8501   # terminal 3: prints https://<random>.trycloudflare.com
+```
+
+The quick-tunnel URL changes on every restart; a fixed name needs a (cheap) domain on Cloudflare
+and a named tunnel. Keep the API on localhost: only the UI port goes through the tunnel.
+
+### Option B: Oracle Cloud Always Free VM (always on, needs a card for sign-up)
+
+An Ampere A1 VM (the free allowance is 2 OCPU / 12 GB RAM in total since mid-2026; check
+Oracle's Always Free page) is far more than enough. The CI pipeline builds the image for both
+`amd64` and `arm64`.
+
+1. **Create the VM** (Ubuntu 24.04, Ampere A1; 1 OCPU / 6 GB is plenty). In the VCN security
    list, open TCP **80** and **443**; on the VM also allow them in the firewall
    (`sudo iptables -I INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT` and persist with
    `netfilter-persistent save`).
@@ -200,36 +224,52 @@ The app needs **~2 GB RAM** (PyTorch + two local models), more than most free Pa
 
 **Chunking: ~500 tokens, 50 overlap, per page.** Big enough to hold a full definition or a
 worked example, small enough that the top 5 chunks (~2.5k tokens) keep prompts cheap. Chunks
-never cross pages, so every citation points to one page. Tokens are counted with the
-embedding model's own tokenizer, and splits fall on sentence boundaries. The embedder reads
-the first 256 tokens of a chunk, but BM25 and the reranker (512 tokens) see all of it; the
-eval scores perfectly with this setting.
+never cross pages, so every citation points to one page. Splits fall on sentence boundaries;
+tokens are estimated locally (~4 characters per token), so chunking costs nothing.
+`gemini-embedding-001` reads up to 2,048 tokens, so it sees every chunk whole.
 
-**Hybrid search + rerank.** Vectors catch paraphrases ("Which states can a process be in?");
-BM25 catches exact terms, acronyms and names that small embedding models blur. Reciprocal
-rank fusion (k = 60) merges the two without calibrating their scores. A cross-encoder then
-rereads the top 20 candidates with the question and keeps the best 5. The eval shows each
-step: vector-only MRR 0.938, RRF 0.950, + rerank 1.000.
+**Gemini for everything (embeddings + answers).** No PyTorch or local models: the install
+shrank by ~1.5 GB, the container from ~3 GB of RAM to ~250 MB, and start-up is instant. The
+trade-offs are real and handled explicitly:
 
-**"Not found" threshold = -7.5 (rerank logit).** Picked from data, not guessed: answerable
-paraphrases scored as low as -5.4, out-of-scope questions -9.6 or below; -7.5 sits in the gap
-(BUG-013). Below it the app answers "Not found in your notes" without calling Gemini. The
-prompt also tells the model to say so when the context lacks the answer.
+- *Embeddings have their own free-tier quota* (reported ~100 requests/min, 30k tokens/min,
+  1,000/day; confirm on the Rate limit page). The embedder sends up to 100 chunks per request
+  but never more estimated tokens than fit in the TPM bucket, so a 300-page PDF is ~10-20
+  requests and takes ~7 minutes at the free TPM, while a 20-page lecture takes ~30 s. Each
+  question costs one embedding request.
+- *Every embedding is cached in SQLite* (model + dimension + task + text hash). Re-indexing,
+  a rebuilt vector store, the eval and repeated questions don't pay twice.
+- *`gemini-embedding-001`, not `gemini-embedding-2`*: the newer model merges a list of texts
+  into **one** vector, which would cost one request per chunk. The embedder refuses any
+  response whose vector count doesn't match.
+- *768 dimensions*, normalised locally (Gemini only normalises the full 3,072-d output); task
+  types `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`.
+- *Privacy:* the notes' text is sent to Google for embedding, and free-tier data may be used to
+  improve Google's products.
 
-**Local embeddings.** all-MiniLM-L6-v2 and ms-marco-MiniLM-L-6-v2 are small (~90 MB each),
-fast on CPU, free, and keep your notes off third-party embedding APIs. Ingestion spends zero
-Gemini quota. Model revisions are pinned (BUG-004) and baked into the Docker image.
+**Hybrid search, no reranker.** Vectors catch paraphrases ("Which states can a process be
+in?"); BM25 catches exact terms, acronyms and names. Reciprocal rank fusion (k = 60) merges the
+two without calibrating their scores. Gemini has no reranking model, and using the answer model
+to rerank would cost a request per question, so the top 5 fused chunks go straight to the
+prompt. On the eval set each strategy already reaches MRR 1.000.
+
+**"Not found" threshold = 0.56 (cosine similarity).** Measured, not guessed (BUG-019): the
+highest out-of-scope question scored 0.553, the lowest answerable one 0.581. Below the threshold
+the app answers "Not found in your notes" with no Gemini answer request. The margin is thin, so
+the threshold leans low on purpose: a wrong "Not found" hides an answer, while a leak costs one
+request and the prompt itself still makes the model reply "Not found". Re-tune on your own notes
+with `python eval/run_eval.py --with-embeddings`.
 
 **Quota protection (free tier).** Defaults are ~80% of the free limits, leaving headroom for
 clock skew and `check_gemini.py`.
 
 | Layer | Behaviour |
 |---|---|
-| Token bucket | App-wide RPM and TPM buckets (estimated tokens, corrected with the real usage afterwards). Waits at most `GEMINI_MAX_WAIT_SECONDS`, else says "busy, try again in N s". |
-| Daily counter | SQLite, survives restarts, resets at **midnight America/Los_Angeles** (Google's reset). At `GEMINI_RPD`, `/ask` returns *"Daily limit reached, resets at 1:30 PM IST (Dec 26)"* without calling Gemini. Every attempt, retries included, is counted. |
+| Token bucket | App-wide RPM and TPM buckets, one pair for answers and one for embeddings (estimated tokens, corrected with the real usage afterwards). Questions wait at most `GEMINI_MAX_WAIT_SECONDS`; ingestion waits up to `GEMINI_EMBED_MAX_WAIT_SECONDS` per batch. |
+| Daily counter | SQLite, survives restarts, resets at **midnight America/Los_Angeles** (Google's reset). At `GEMINI_RPD`, `/ask` returns *"Daily limit reached, resets at 1:30 PM IST (Dec 26)"* without calling Gemini; the embedding counter (`GEMINI_EMBED_RPD`, separate file) says *"Daily limit reached (embeddings), …"*. Every attempt, retries included, is counted. |
 | 429 handling | Reads `RetryInfo` from the error; up to 3 retries with exponential backoff + jitter (capped at 60 s). A per-day quota error marks the day as exhausted. Streams are retried only before the first token. |
 | Answer cache | Key = normalised question + retrieved chunk ids + model + prompt version, TTL 24 h. New notes change the chunk ids, so stale answers aren't served. |
-| Small prompts | Top 5 chunks, `GEMINI_MAX_OUTPUT_TOKENS=800`, thinking budget 0, token usage logged per request. |
+| Small prompts | Top 5 chunks, `GEMINI_MAX_OUTPUT_TOKENS=800`, no thinking budget sent to Gemini 3.x (BUG-017), token usage logged per request. |
 | Timeouts | Every call has a timeout; identical concurrent questions share one Gemini call (single-flight). |
 
 **Caching everywhere it pays.**
@@ -237,17 +277,18 @@ clock skew and `check_gemini.py`.
 | Cache | Where | Invalidated by |
 |---|---|---|
 | Content hash | ingestion registry | file bytes change |
-| Query embeddings | in-memory TTL/LRU | TTL |
+| Embeddings (chunks and questions) | SQLite, persistent | never (keyed by model, dimension, task, text) |
+| Query embeddings | in-memory TTL/LRU in front of SQLite | TTL |
 | Retrieval results | in-memory, keyed by query + index generation | any ingest (generation bump) |
 | BM25 index | in-memory snapshot | generation bump (atomic swap, BUG-007) |
 | Answers | SQLite | TTL, or different chunk ids/model/prompt |
-| Models | process-wide `lru_cache`, warmed at start-up | restart |
+| Gemini clients, Chroma, guards | one per process (`Container`) | restart |
 | UI | `st.cache_resource` client, short `st.cache_data` for usage/documents | TTL, cleared after upload |
 | Docker / CI | layer cache, uv cache, GHA build cache | lockfile changes |
 
 **Rate limits.** `/ask` 10/min and 200/day per IP lets one student work normally while one
 abusive client can't drain the shared Gemini quota. `/ingest` 5/min and 20/day because
-ingestion is CPU-heavy. Responses are 429 with an accurate `Retry-After`, which the UI turns
+uploads use the embedding quota. Responses are 429 with an accurate `Retry-After`, which the UI turns
 into "try again in N seconds". Behind the UI, the real visitor IP is passed in
 `X-End-User-IP`, trusted only on requests that carry a valid API key.
 
@@ -257,38 +298,44 @@ thumb-sized, and sources go in expanders so long passages don't push the answer 
 
 ## Evaluation results
 
-`make eval` (or `python eval/run_eval.py`) runs **without Gemini** by default and writes
-`eval/results/latest.md` and `latest.json`. `--with-llm` also generates answers (throttled
-to `GEMINI_RPM` and counted against the daily quota); `--limit N` caps the question count.
-Full report: [eval/RESULTS.md](eval/RESULTS.md).
+`make eval` (or `python eval/run_eval.py`) runs **without any Gemini call** by default (BM25
+only) and writes `eval/results/latest.md` and `latest.json`. `--with-embeddings` adds vector and
+hybrid search plus the not-found gate and a threshold sweep (~4 embedding requests for the
+corpus + 1 per question the first time; cached afterwards, so re-runs are free).
+`--with-llm` also generates answers (throttled to `GEMINI_RPM`, counted against the daily
+quota); `--limit N` caps the question count. Full report: [eval/RESULTS.md](eval/RESULTS.md).
 
 20 labelled questions over 2 PDFs (9 pages); a hit = expected file **and page** in the top 5.
+Embeddings: `gemini-embedding-001`, 768-d.
 
 | Strategy | Hit-rate@5 | MRR |
 |---|---|---|
-| vector only | 1.00 | 0.938 |
+| vector only (Gemini) | 1.00 | 1.000 |
 | BM25 only | 1.00 | 1.000 |
-| hybrid (RRF) | 1.00 | 0.950 |
-| **hybrid + rerank** | **1.00** | **1.000** |
+| **hybrid (RRF), as served** | **1.00** | **1.000** |
 
-Not-found gate at -7.5: **20/20** answerable questions reach the LLM, **3/3** out-of-scope
+For comparison, the earlier local MiniLM embeddings reached MRR 0.938 vector-only and needed
+the cross-encoder to reach 1.000.
+
+Not-found gate at 0.56: **20/20** answerable questions reach the LLM, **3/3** out-of-scope
 questions ("capital of France", "TCP handshake", "Pride and Prejudice") are refused.
 
 The corpus is small and written for this project, so these numbers show the pipeline works and
-guard against regressions (CI fails if they drop). They don't predict accuracy on any course's
+guard against regressions (CI fails if the offline BM25 numbers drop). They don't predict accuracy on any course's
 notes. Add your own questions to `eval/questions.jsonl` to measure that.
 
 ## Testing and CI/CD
 
 ```bash
-make test               # ~165 tests; Gemini is always mocked
-pytest -m "not slow"    # skip the tests that load the real local models
+make test               # ~190 tests, ~30 s; Gemini (answers and embeddings) is always faked
 make lint               # ruff check + format check
 make audit              # pip-audit (reviewed ignore list) + bandit
 ```
 
-Covered: chunker, RRF fusion, BM25, caches, token bucket, daily-counter reset across the LA
-midnight, 429 retry/backoff, the RAG service, and the API, including security cases: 401 for
+Covered: chunker, RRF fusion, BM25, the vector store (real Chroma, deterministic fake
+embeddings), the embedder (batching, TPM-sized batches, cache, normalisation, 429s, daily
+quota), caches, token bucket, daily-counter reset across the LA midnight, 429 retry/backoff,
+the RAG service, and the API, including security cases: 401 for
 a missing or wrong key, 400 for non-PDF/fake-PDF/encrypted uploads, 413 for oversized bodies,
 422 for over-long questions, and 429 with `Retry-After`.
 
@@ -297,7 +344,7 @@ a missing or wrong key, 400 for non-PDF/fake-PDF/encrypted uploads, 413 for over
 | Job | Checks |
 |---|---|
 | lint | ruff check, ruff format --check |
-| test | pytest (models cached between runs) |
+| test | pytest |
 | audit | pip-audit on the hashed lock, bandit |
 | gitleaks | full-history secret scan |
 | docker | builds the image, smoke-tests `/health` and auth in a container; on `main` pushes a multi-arch image (with SBOM + provenance) to GHCR |
@@ -316,9 +363,15 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 - **Single process:** the slowapi limits and in-memory caches live in one API process. Running
   several replicas would need Redis for limits and a shared vector store.
 - **Encrypted PDFs are always rejected**, even ones with only permission restrictions.
-- **Small embedding context:** MiniLM reads 256 tokens of each 500-token chunk (BM25 and the
-  reranker compensate).
-- **English-centric models.** Other languages will retrieve poorly.
+- **Uploads are rate-bound:** big PDFs take minutes at the free embedding TPM, and an upload
+  that hits the daily embedding limit is rejected whole (nothing half-indexed; retry after
+  the reset).
+- **No reranker:** relevance comes from RRF order plus a cosine-similarity gate with a thin
+  measured margin (0.553 vs 0.581); re-tune it on your own notes.
+- **Online only:** both search and answers need the Gemini API; without a key or quota the
+  app can't search.
+- **Multilingual embeddings, English prompt and BM25 stop words:** other languages work for
+  vector search but keyword search and the prompt are tuned for English.
 - **The free tier may change.** Google can change models or limits at any time; re-check the
   Rate limit page and adjust `.env`. Free-tier prompts may be used by Google to improve its
   products, so don't upload confidential material.
@@ -327,7 +380,7 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Challenges faced
 
-Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (18 entries), where every bug is recorded with
+Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (19 entries), where every bug is recorded with
 its root cause, fix, regression test and lesson.
 
 - **A threshold that looked fine but wasn't (BUG-013).** The first "Not found" threshold
@@ -347,11 +400,16 @@ its root cause, fix, regression test and lesson.
   strict with no allowlist.
 - **Supply chain (BUG-004, BUG-014, BUG-015).** Unpinned model downloads; unfixed advisories
   in Chroma/orjson/pillow (each reviewed and documented, CI fails on anything new); CPU-only
-  torch builds that pip-audit skips (audited at the upstream version instead); `assert`-based
+  torch builds that pip-audit skipped (gone since the switch to Gemini embeddings); `assert`-based
   build checks that `python -O` would remove.
 - **Small things that would hurt real users (BUG-001, BUG-009, BUG-010).** A file named
   `.pdf` became `pdf.pdf`; on phones the page title hid under Streamlit's header; the
   uploader advertised 200 MB while the API allows 20 MB.
+- **Moving everything to Gemini (BUG-017, BUG-018, BUG-019).** The first real key exposed
+  three things mocks never could: Gemini 3.x rejects the `thinking_budget` setting with a bare
+  400; the key used Google's newer `AQ.` format, which neither gitleaks' default rules nor our
+  log redaction recognised; and a guessed similarity threshold (0.6) would have refused a real
+  question. Each is fixed with a regression test, and the threshold now comes from a sweep.
 - **Windows quirks (BUG-012).** Chroma keeps files open, so deleting a temp directory failed
   on Windows only.
 

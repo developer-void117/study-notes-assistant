@@ -56,6 +56,8 @@ def _error_from(response: httpx.Response) -> ApiError:
         return ApiError(422, msg.removeprefix("Value error, "))
     if 400 <= response.status_code < 500:
         return ApiError(response.status_code, detail or "The request was rejected.")
+    if response.status_code == 503 and detail:
+        return ApiError(503, detail)  # e.g. "The answer service is not configured ..."
     return ApiError(response.status_code, "The server had a problem. Please try again.")
 
 

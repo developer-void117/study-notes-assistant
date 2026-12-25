@@ -1,4 +1,4 @@
-"""Eval harness: metric maths (fast) and a retrieval-quality regression gate (slow)."""
+"""Eval harness: metric maths, dataset checks and an offline retrieval-quality gate."""
 
 from __future__ import annotations
 
@@ -31,25 +31,31 @@ def test_eval_dataset_is_well_formed() -> None:
     assert {q["file"].removesuffix(".pdf") for q in questions} <= corpus
 
 
-@pytest.mark.slow
 def test_retrieval_quality_does_not_regress(tmp_path: Path) -> None:
-    """Regression test for BUG-013: real models, sample corpus, default settings."""
+    """Offline quality gate (no API): BM25 on the sample corpus, default settings.
+
+    The embedding-dependent parts (vector search, relevance threshold: BUG-013, BUG-019) need
+    real Gemini embeddings and are measured with ``eval/run_eval.py --with-embeddings``;
+    the committed eval/RESULTS.md records the latest run.
+    """
     from app.config import Settings
     from eval.run_eval import build_container
 
     settings = Settings(_env_file=None)
-    container = build_container(settings, tmp_path)
+    container = build_container(settings, tmp_path, embeddings=False)
     questions = [Question(**row) for row in load_jsonl(EVAL_DIR / "questions.jsonl")]
-    results = [(q, container.retriever.search(q.question)) for q in questions]
-
-    ranks = [rank_of([(r.chunk.source, r.chunk.page) for r in res.chunks], q) for q, res in results]
+    ranks = []
+    for q in questions:
+        ids = [cid for cid, _ in container.bm25.search(q.question, 5)]
+        chunks = container.registry.get_chunks(ids)
+        ranks.append(rank_of([(chunks[i].source, chunks[i].page) for i in ids], q))
     hit_rate, mrr = score(ranks)
     assert hit_rate >= 0.95 and mrr >= 0.9, json.dumps(ranks)
 
-    passing = sum(res.passes(settings.rerank_score_threshold) for _, res in results)
-    assert passing >= 19, "answerable questions wrongly gated as 'Not found'"
 
-    for row in load_jsonl(EVAL_DIR / "negatives.jsonl"):
-        assert not container.retriever.search(row["question"]).passes(
-            settings.rerank_score_threshold
-        ), row["question"]
+def test_offline_eval_writes_a_report(tmp_path: Path) -> None:
+    from eval.run_eval import main
+
+    assert main(["--limit", "3", "--out", str(tmp_path)]) == 0
+    report = (tmp_path / "latest.md").read_text(encoding="utf-8")
+    assert "BM25 only" in report and "offline run" in report

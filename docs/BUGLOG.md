@@ -27,6 +27,29 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-019: Guessed similarity threshold (0.6) wrongly answered "Not found" after the switch to Gemini embeddings
+- Date: 2026-12-25
+- Stage: retrieval
+- Symptom: after replacing the local MiniLM + cross-encoder with `gemini-embedding-001`, the
+  first `eval/run_eval.py --with-embeddings` run passed only 19/20 answerable questions through
+  the not-found gate: "What is the convoy effect?" would have got "Not found in your notes"
+  even though its page was ranked first.
+- Error: Q7 best cosine similarity 0.581 < RELEVANCE_THRESHOLD 0.6
+- Root cause: same mistake as BUG-013: the initial default was a guess made before measuring.
+  Gemini similarities sit in a narrow band; off-topic questions reached 0.553 (the TCP
+  question is close to OS notes in meaning) and answerable ones started at 0.581.
+- Fix: `app/config.py` default `RELEVANCE_THRESHOLD = 0.56` (just above the highest off-topic
+  score, leaning low because a false "Not found" is worse than one extra request); the eval
+  sweep now always includes the configured threshold. Measured with real embeddings:
+  20/20 answerable pass, 3/3 off-topic blocked (eval/RESULTS.md).
+- Regression test: none automated for the threshold itself, because it needs real Gemini embeddings
+  and CI must never call the API; `tests/test_eval.py::test_retrieval_quality_does_not_regress`
+  now gates the offline (BM25) quality instead, and `--with-embeddings` re-measures the gate.
+  The model-pinning test for BUG-004 was retired with the local models (there are no model
+  weights to pin any more).
+- Lesson: every model change invalidates score thresholds: re-run the labelled sweep before
+  choosing a default, and keep negatives that are topically close to the corpus.
+
 ## BUG-018: Log redaction and gitleaks did not recognise the newer "AQ." Google API keys
 - Date: 2026-12-25
 - Stage: security

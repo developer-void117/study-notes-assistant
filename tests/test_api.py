@@ -30,7 +30,6 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
         "data_dir": tmp_path / "data",
         "app_api_key": API_KEY,
         "gemini_api_key": "fake-gemini-key",
-        "warmup_models": False,
         "ask_rate_limit": "100/minute",
         "ingest_rate_limit": "100/minute",
         "max_upload_mb": 1,
@@ -139,7 +138,7 @@ def test_ask_non_streaming_json(client: TestClient) -> None:
 
 
 def test_ask_not_found_does_not_call_gemini(tmp_path: Path) -> None:
-    client, _, fake = make_client(tmp_path, chunks=[ranked("x", score=-10)])
+    client, _, fake = make_client(tmp_path, chunks=[ranked("x", score=0.1)])
     body = client.post(
         "/ask", json={"question": "Capital of France?", "stream": False}, headers=HEADERS
     ).json()
@@ -290,6 +289,50 @@ def test_usage_reports_counts_and_reset_time(tmp_path: Path) -> None:
     assert usage["requests_remaining"] == usage["requests_limit"] - 1
     assert "IST" in usage["reset_at_display"]
     assert usage["model"] == "gemini-3.5-flash-lite"
+    assert usage["embedding_model"] == "gemini-embedding-001"
+    assert usage["embed_requests_used"] == 0
+    assert usage["embed_requests_remaining"] == usage["embed_requests_limit"]
+
+
+class _QuotaIndexer:
+    def add_chunks(self, chunks: object) -> None:
+        from app.llm.base import LLMQuotaExhaustedError
+
+        raise LLMQuotaExhaustedError("Daily limit reached (embeddings), resets at 1:30 PM IST")
+
+
+class _NoKeyIndexer:
+    def add_chunks(self, chunks: object) -> None:
+        from app.llm.base import LLMNotConfiguredError
+
+        raise LLMNotConfiguredError("GEMINI_API_KEY is not set")
+
+
+@pytest.mark.parametrize(
+    ("indexer", "status", "text"),
+    [
+        (_QuotaIndexer(), 429, "Daily limit reached (embeddings)"),
+        (_NoKeyIndexer(), 503, "not configured"),
+    ],
+)
+def test_ingest_embedding_errors_are_clean(
+    tmp_path: Path, indexer: object, status: int, text: str
+) -> None:
+    client, container, _ = make_client(tmp_path)
+    words: Callable[[str], int] = lambda t: len(t.split())  # noqa: E731
+    container.__dict__["pipeline"] = IngestionPipeline(
+        container.settings, container.registry, indexers=[indexer], token_counter=words
+    )
+    pdf = make_pdf(["Paging divides memory into frames of equal size for processes."])
+    response = client.post(
+        "/ingest", files={"file": ("notes.pdf", pdf, "application/pdf")}, headers=HEADERS
+    )
+    assert response.status_code == status
+    assert text in response.json()["detail"]
+    if status == 429:
+        assert int(response.headers["Retry-After"]) > 0
+    assert container.registry.list_documents() == []  # nothing half-ingested
+    assert "GEMINI_API_KEY" not in response.text  # no internals leaked
 
 
 def test_cors_allows_only_streamlit_origin(client: TestClient) -> None:

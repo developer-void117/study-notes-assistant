@@ -1,1 +1,1 @@
-"""Vector store, BM25, hybrid fusion and cross-encoder rerank (stage 2)."""
+"""Vector store, BM25, hybrid fusion and relevance-scored retriever (Gemini embeddings)."""

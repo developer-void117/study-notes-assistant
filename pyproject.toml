@@ -1,7 +1,7 @@
 [project]
 name = "study-notes-assistant"
 version = "0.1.0"
-description = "RAG assistant over course PDFs with cited answers (Gemini free tier, local embeddings)."
+description = "RAG assistant over course PDFs with cited answers (Gemini free tier: embeddings + generation)."
 requires-python = ">=3.11,<3.12"
 readme = "README.md"
 
@@ -25,7 +25,7 @@ testpaths = ["tests"]
 addopts = "-ra -q"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "slow: loads real ML models (embeddings / cross-encoder)",
+    "slow: long-running tests (none at the moment)",
 ]
 
 [tool.bandit]

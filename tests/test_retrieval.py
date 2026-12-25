@@ -1,6 +1,6 @@
-"""Retrieval: RRF fusion, BM25 cache invalidation, hybrid search, reranker, retrieval cache.
+"""Retrieval: RRF fusion, BM25, hybrid search, vector store, relevance gate, caches.
 
-Fast tests use fake searchers/models; tests marked ``slow`` load the real local models.
+Embeddings come from a deterministic fake (no model, no API); Chroma is real.
 """
 
 from __future__ import annotations
@@ -14,9 +14,10 @@ from app.ingestion.chunker import Chunk
 from app.ingestion.registry import DocumentRecord, DocumentRegistry, utc_now_iso
 from app.retrieval.bm25 import BM25Index, tokenize
 from app.retrieval.hybrid import HybridRetriever, reciprocal_rank_fusion
-from app.retrieval.models import Candidate
-from app.retrieval.reranker import Reranker, RetrievalResult, Retriever
+from app.retrieval.retriever import RetrievalResult, Retriever
+from app.retrieval.vector_store import VectorStore, collection_name
 from app.ttl_cache import TTLCache
+from tests.fakes import FakeEmbedder
 
 
 # --------------------------------------------------------------------------- helpers
@@ -42,11 +43,16 @@ class FixedSearcher:
         return [(cid, 1.0 / (i + 1)) for i, cid in enumerate(self.ids[:k])]
 
 
-class KeywordOverlapModel:
-    """Fake cross-encoder: score = number of query words found in the chunk."""
+class FixedSimilarities:
+    """Stands in for the vector store's ``similarities`` (counts calls)."""
 
-    def predict(self, pairs, **_kwargs):  # type: ignore[no-untyped-def]
-        return [float(sum(w in text.lower() for w in q.lower().split())) for q, text in pairs]
+    def __init__(self, sims: dict[str, float]) -> None:
+        self.sims = sims
+        self.calls = 0
+
+    def similarities(self, query: str, ids: Sequence[str]) -> dict[str, float]:
+        self.calls += 1
+        return {i: self.sims[i] for i in ids if i in self.sims}
 
 
 @pytest.fixture
@@ -120,17 +126,17 @@ def test_hybrid_fuses_and_attaches_chunks(registry: DocumentRegistry) -> None:
     assert "ghost" not in {c.chunk.chunk_id for c in candidates}  # orphan vector ignored
 
 
-def test_reranker_orders_by_model_score(settings: Settings) -> None:
-    chunk = lambda cid, text: Chunk(cid, "d", "f.pdf", 1, 0, text, 1)  # noqa: E731
-    candidates = [
-        Candidate(chunk("1", "nothing relevant"), 0.03, 1, None),
-        Candidate(chunk("2", "deadlock needs circular wait"), 0.02, 2, 1),
-    ]
-    ranked = Reranker(settings, model=KeywordOverlapModel()).rerank(
-        "circular wait deadlock", candidates, top_k=1
-    )
-    assert [r.chunk.chunk_id for r in ranked] == ["2"]
-    assert ranked[0].score == 3.0
+def test_retriever_scores_top_k_and_gates_on_best_similarity(
+    settings: Settings, registry: DocumentRegistry
+) -> None:
+    add_doc(registry, "a", ["alpha", "beta", "gamma"])
+    hybrid = HybridRetriever(FixedSearcher(["a-0", "a-1", "a-2"]), FixedSearcher([]), registry)
+    sims = FixedSimilarities({"a-0": 0.40, "a-1": 0.71, "a-2": 0.30})
+    s = settings.model_copy(update={"context_top_k": 2})
+    result = Retriever(s, hybrid, sims).search("q")  # type: ignore[arg-type]
+    assert [r.chunk.chunk_id for r in result.chunks] == ["a-0", "a-1"]  # RRF order, top 2
+    assert result.top_score == pytest.approx(0.71)  # best similarity among the context
+    assert result.passes(0.56) and not result.passes(0.8)
 
 
 def test_retriever_caches_results_until_new_ingest(
@@ -139,7 +145,7 @@ def test_retriever_caches_results_until_new_ingest(
     add_doc(registry, "a", ["alpha text", "beta text"])
     vector = FixedSearcher(["a-0", "a-1"])
     hybrid = HybridRetriever(vector, FixedSearcher([]), registry)
-    retriever = Retriever(settings, hybrid, Reranker(settings, model=KeywordOverlapModel()))
+    retriever = Retriever(settings, hybrid, FixedSimilarities({"a-0": 0.9}))  # type: ignore[arg-type]
 
     first = retriever.search("alpha")
     again = retriever.search("  ALPHA ")  # normalised to the same cache key
@@ -151,9 +157,69 @@ def test_retriever_caches_results_until_new_ingest(
 
 
 def test_retrieval_result_threshold() -> None:
-    assert RetrievalResult([], None).passes(-100) is False
-    result = RetrievalResult([], 1.5)
-    assert result.passes(1.0) and not result.passes(2.0)
+    assert RetrievalResult([], None).passes(-1.0) is False
+    result = RetrievalResult([], 0.6)
+    assert result.passes(0.56) and not result.passes(0.7)
+
+
+# --------------------------------------------------------------------------- vector store
+def test_vector_store_search_similarities_and_query_cache(
+    settings: Settings, registry: DocumentRegistry
+) -> None:
+    chunks = add_doc(
+        registry, "a", ["semaphores and monitors", "paging frames tables", "photosynthesis light"]
+    )
+    embedder = FakeEmbedder()
+    store = VectorStore(settings, embedder=embedder)
+    store.add_chunks(chunks)
+    assert store.count() == 3 and embedder.document_calls == 1  # one batched call
+
+    hits = store.search("paging frames", 2)
+    assert hits[0][0] == "a-1" and hits[0][1] > hits[1][1]
+    sims = store.similarities("paging frames", ["a-1", "a-2"])
+    assert sims["a-1"] == pytest.approx(hits[0][1], abs=1e-4)
+    assert sims["a-1"] > 0.5 > sims["a-2"]
+    assert embedder.query_calls == 1  # same question: embedded once (in-memory cache)
+
+
+def test_vector_store_uses_one_collection_per_embedding_space(settings: Settings) -> None:
+    assert collection_name(settings) == "chunks-gemini-embedding-001-768"
+    other = settings.model_copy(update={"gemini_embedding_dim": 3072})
+    assert collection_name(other) != collection_name(settings)
+
+
+def test_vector_store_drops_legacy_local_collection_and_resyncs(
+    settings: Settings, registry: DocumentRegistry
+) -> None:
+    import chromadb
+    from chromadb.config import Settings as ChromaSettings
+
+    settings.chroma_dir.mkdir(parents=True, exist_ok=True)
+    legacy = chromadb.PersistentClient(
+        path=str(settings.chroma_dir), settings=ChromaSettings(anonymized_telemetry=False)
+    )
+    legacy.get_or_create_collection("chunks")  # old MiniLM vectors (384-d)
+    add_doc(registry, "a", ["one thing", "another thing"])
+
+    store = VectorStore(settings, embedder=FakeEmbedder())
+    names = {getattr(c, "name", c) for c in store._client.list_collections()}
+    assert "chunks" not in names
+    assert store.sync_from_registry(registry) == 2  # re-embedded from SQLite, no PDF needed
+    assert store.sync_from_registry(registry) == 0
+
+
+def test_vector_store_creates_embedder_lazily(settings: Settings) -> None:
+    created: list[FakeEmbedder] = []
+
+    def factory() -> FakeEmbedder:
+        created.append(FakeEmbedder())
+        return created[-1]
+
+    store = VectorStore(settings, embedder_factory=factory)
+    assert created == []  # app starts without touching Gemini
+    store.embed_query("hello")
+    store.embed_query("other")
+    assert len(created) == 1
 
 
 # --------------------------------------------------------------------------- TTL cache
@@ -170,13 +236,13 @@ def test_ttl_cache_expires_and_evicts_lru() -> None:
     assert cache.hits == 2 and cache.misses == 2
 
 
-# --------------------------------------------------------------------------- real models
-@pytest.mark.slow
-def test_end_to_end_with_real_models(settings: Settings) -> None:
+# --------------------------------------------------------------------------- end to end
+def test_end_to_end_with_fake_embeddings(settings: Settings) -> None:
     from app.container import Container
     from tests.pdf_utils import make_pdf
 
     container = Container(settings)
+    container.__dict__["embedder"] = FakeEmbedder()
     pages = [
         "A semaphore is an integer accessed only through atomic wait and signal operations.",
         "Paging divides memory into fixed-size frames. The TLB caches page table entries.",
@@ -184,9 +250,8 @@ def test_end_to_end_with_real_models(settings: Settings) -> None:
     ]
     container.pipeline.ingest_bytes(make_pdf(pages), "notes.pdf")
 
-    result = container.retriever.search("What caches page-table entries?")
+    result = container.retriever.search("Which cache stores page table entries?")
     assert result.chunks[0].chunk.page == 2
-    assert result.passes(settings.rerank_score_threshold)
-
-    off_topic = container.retriever.search("Who won the football world cup in 2018?")
-    assert not off_topic.passes(settings.rerank_score_threshold)
+    by_page = {r.chunk.page: r.score for r in result.chunks}
+    assert result.top_score == by_page[2]  # the relevant page is also the most similar
+    assert by_page[2] > by_page.get(3, 0.0)

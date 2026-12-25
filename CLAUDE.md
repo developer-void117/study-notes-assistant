@@ -24,9 +24,9 @@ citations (file + page). Python 3.11.
 | Config     | `app/config.py`     | pydantic-settings, reads `.env`. The only place settings are read. |
 | Logging    | `app/logging_config.py` | structlog, JSON or console; secrets are redacted by a processor. |
 | Ingestion  | `app/ingestion/`    | pypdf loader, ~500-token chunker (50 overlap), content-hash skip. |
-| Retrieval  | `app/retrieval/`    | ChromaDB (persistent) + BM25 → RRF fusion → cross-encoder rerank. |
-| LLM        | `app/llm/`          | `base.py` interface; Gemini is the only implementation. Limiter + cache. |
-| RAG        | `app/rag/`          | prompt building + retrieve → rerank → generate. |
+| Retrieval  | `app/retrieval/`    | ChromaDB (persistent, Gemini vectors) + BM25 → RRF fusion → similarity gate. |
+| LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |
+| RAG        | `app/rag/`          | prompt building + retrieve → gate → generate. |
 | API        | `app/api/`          | FastAPI, X-API-Key auth, slowapi rate limits. |
 | UI         | `ui/streamlit_app.py` | Talks to the API only. |
 
@@ -35,10 +35,11 @@ citations (file + page). Python 3.11.
 - **Secrets**: only in `.env` (gitignored). Read them through `app.config.get_settings()`
   as `SecretStr`. Never print, log or return the Gemini key, the app key, raw
   headers or full prompts.
-- **Gemini quota is precious (free tier)**: every Gemini call goes through the
-  limiter, the daily counter and the answer cache. Tests and CI must **never**
+- **Gemini quota is precious (free tier)**: every Gemini call goes through a
+  limiter, a daily counter and a cache (answers and embeddings each have their own). Tests and CI must **never**
   call the real API — mock it.
-- **Embeddings run locally** (sentence-transformers). Ingestion never uses Gemini.
+- **Embeddings come from Gemini** (`gemini-embedding-001`) with their own quota guard and a
+  persistent cache. Every embedding call goes through `GeminiEmbedder`; never embed elsewhere.
 - Type hints and docstrings on all public functions; use `structlog` loggers
   (`get_logger(__name__)`), not `print`, in app code.
 - Clients get generic error messages; full details go to server logs only.
@@ -55,9 +56,10 @@ make api         # uvicorn app.api.main:create_app --factory --port 8000
 make ui          # streamlit run ui/streamlit_app.py
 
 python -m app.ingestion <pdfs or folders> [--list] [--show-chunks N]   # ingest via CLI
-python -m app.retrieval "question"                                     # search via CLI
+python -m app.retrieval "question"                                     # search via CLI (1 embedding request)
 python -m app.rag "question"                                           # ask (uses Gemini)
-python scripts/check_gemini.py [--list-models]                         # verify key + model
+python scripts/check_gemini.py [--list-models]                         # verify key + both models
+python eval/run_eval.py [--with-embeddings] [--with-llm] [--limit N]   # eval (offline by default)
 python scripts/make_sample_pdf.py                                      # sample PDFs from eval/corpus
 ```
 

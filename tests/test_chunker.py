@@ -6,8 +6,13 @@ import itertools
 
 import pytest
 
-from app.config import Settings
-from app.ingestion.chunker import chunk_document, chunk_text, get_token_counter, make_chunk_id
+from app.ingestion.chunker import (
+    approx_token_count,
+    chunk_document,
+    chunk_text,
+    get_token_counter,
+    make_chunk_id,
+)
 from app.ingestion.loader import LoadedPDF, PageText
 
 
@@ -101,11 +106,14 @@ def test_chunk_ids_are_deterministic() -> None:
     assert make_chunk_id("f" * 64, 7) == "ffffffffffffffff-00007"
 
 
-@pytest.mark.slow
-def test_real_tokenizer_respects_500_token_chunks() -> None:
-    """Uses the actual MiniLM tokenizer (downloaded once, ~1 MB)."""
-    s = Settings(_env_file=None)
-    count = get_token_counter(s.embedding_model, s.embedding_model_revision)
+def test_approx_token_count() -> None:
+    assert approx_token_count("") == 0
+    assert approx_token_count("a b c") == 3  # at least one token per word
+    assert approx_token_count("x" * 400) == 100  # ~4 characters per token
+
+
+def test_default_counter_respects_500_token_chunks() -> None:
+    count = get_token_counter()
     text = "Gradient descent updates parameters in the direction of the negative gradient. " * 120
     chunks = chunk_text(text, chunk_size=500, overlap=50, count=count)
     assert len(chunks) >= 2

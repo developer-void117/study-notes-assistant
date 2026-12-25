@@ -1,4 +1,4 @@
-"""RAG service: retrieve -> rerank -> (cache) -> generate, as a stream of events.
+"""RAG service: retrieve -> relevance gate -> (cache) -> generate, as a stream of events.
 
 Streaming is the single code path; the non-streaming :meth:`RAGService.answer`
 just collects the events. Event types (JSON-serialisable dicts):
@@ -34,7 +34,7 @@ from app.rag.prompt import (
     is_not_found,
 )
 from app.retrieval.models import RankedChunk
-from app.retrieval.reranker import Retriever
+from app.retrieval.retriever import Retriever
 
 log = get_logger(__name__)
 
@@ -130,8 +130,12 @@ class RAGService:
     def stream_answer(self, question: str) -> Iterator[Event]:
         """Yield answer events for ``question`` (see module docstring)."""
         started = time.perf_counter()
-        result = self.retriever.search(question)
-        threshold = self.settings.rerank_score_threshold
+        try:
+            result = self.retriever.search(question)  # embeds the question via Gemini
+        except LLMError as exc:
+            yield self._error(exc)
+            return
+        threshold = self.settings.relevance_threshold
         if not result.passes(threshold):
             log.info("answer_not_found", top_score=result.top_score, threshold=threshold)
             yield {"type": "sources", "sources": []}
@@ -139,7 +143,7 @@ class RAGService:
             yield self._done("not_found", False, [], {}, started)
             return
 
-        chunks = result.chunks[: self.settings.rerank_top_k]
+        chunks = result.chunks[: self.settings.context_top_k]
         sources = _sources(chunks)
         yield {"type": "sources", "sources": [asdict(s) for s in sources]}
 
@@ -242,7 +246,9 @@ class RAGService:
     def _error(self, exc: LLMError) -> Event:
         message = exc.user_message
         if isinstance(exc, LLMQuotaExhaustedError):
-            message = self.counter.limit_message()  # "Daily limit reached, resets at ... IST"
+            # "Daily limit reached[ (embeddings)], resets at ... IST" from whichever counter hit it
+            text = str(exc)
+            message = text if text.startswith("Daily limit") else self.counter.limit_message()
         if isinstance(exc, LLMNotConfiguredError):
             log.error("llm_not_configured", detail=str(exc))
         else:
