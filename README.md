@@ -162,10 +162,10 @@ Set `ENABLE_API_DOCS=true` to get interactive docs at `/docs` (off by default).
 ## Going live
 
 The app needs **~2 GB RAM** (PyTorch + two local models), more than most free PaaS tiers
-(512 MB) give. Recommended: **Oracle Cloud Always Free**, an Ampere A1 VM (up to 4 OCPU /
-24 GB RAM). The CI pipeline builds the image for both `amd64` and `arm64`.
+(512 MB) give. Recommended: **Oracle Cloud Always Free**, an Ampere A1 VM (the free allowance is 2 OCPU /
+12 GB RAM in total since mid-2026; check Oracle's Always Free page). The CI pipeline builds the image for both `amd64` and `arm64`.
 
-1. **Create the VM** (Ubuntu 24.04, Ampere A1, 2 OCPU / 12 GB is plenty). In the VCN security
+1. **Create the VM** (Ubuntu 24.04, Ampere A1, 2 OCPU / 12 GB, the whole free allowance, which is plenty). In the VCN security
    list, open TCP **80** and **443**; on the VM also allow them in the firewall
    (`sudo iptables -I INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT` and persist with
    `netfilter-persistent save`).
