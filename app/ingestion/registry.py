@@ -111,6 +111,27 @@ class DocumentRegistry:
         except self.db.integrity_errors as exc:
             raise DuplicateDocumentError(record.doc_id) from exc
 
+    def delete_document(self, doc_id: str) -> tuple[DocumentRecord, list[str]] | None:
+        """Remove a document and its chunks atomically; returns it and its chunk ids.
+
+        Returns None if there is no such document. Bumps the generation, so BM25 and the
+        retrieval cache forget the document at once.
+        """
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            if row is None:
+                return None
+            ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+            ]
+            conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'")
+        return DocumentRecord(**dict(row)), ids
+
     def list_documents(self) -> list[DocumentRecord]:
         """All documents, newest first."""
         with self._connect() as conn:

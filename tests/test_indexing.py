@@ -89,7 +89,7 @@ def test_reserve_for_questions_pauses_indexing_early(
     indexer.submit("d" * 64, "d.pdf", chunks("d", 50))
     assert indexer.wait_idle(5)
     job = indexer.status()[0]
-    assert job["state"] == "paused" and "budget" in str(job["message"])
+    assert job["state"] == "paused" and "processing new notes" in str(job["message"])
     assert target.added == []  # 25 - 10 < 20: questions keep their reserve
     indexer.stop()
 

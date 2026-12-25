@@ -66,12 +66,14 @@ class IndexJob:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     retry_at: float | None = None  # unix seconds, while paused
+    cancelled: bool = False
     chunks: list[Chunk] = field(default_factory=list, repr=False)
 
     def public(self) -> dict[str, object]:
         """JSON-friendly view (no chunk text)."""
         data = asdict(self)
         data.pop("chunks")
+        data.pop("cancelled")
         data["percent"] = round(100 * self.done / self.total) if self.total else 100
         return data
 
@@ -125,6 +127,21 @@ class BackgroundIndexer:
         log.info("index_job_queued", doc_id=doc_id[:12], chunks=len(chunks))
         self._wake.set()
         return job
+
+    def cancel(self, doc_id: str, timeout: float = 60.0) -> None:
+        """Forget a document's job; returns once the worker no longer touches it.
+
+        Used before deleting a document, so no vector is added after the delete.
+        """
+        with self._lock:
+            job = self._jobs.pop(doc_id, None)
+            if job is None:
+                return
+            job.cancelled = True
+        deadline = time.monotonic() + timeout
+        while job.state == "indexing" and time.monotonic() < deadline:
+            time.sleep(0.05)  # the current slice (one embedding request) finishes first
+        log.info("index_job_cancelled", doc_id=doc_id[:12], done=job.done)
 
     def resume_missing(self) -> int:
         """Queue every registered chunk that has no vector (after a restart). Returns count."""
@@ -192,20 +209,23 @@ class BackgroundIndexer:
     def _process(self, job: IndexJob) -> None:
         job.state, job.message, job.retry_at = "indexing", "", None
         while job.done < job.total and not self._stop.is_set():
+            if job.cancelled:  # its document is being deleted
+                job.state = "failed"
+                return
             part = job.chunks[job.done : job.done + _SLICE]
             remaining = self.counter.snapshot().requests_remaining
             if remaining - len(part) < self.reserve:
-                self._pause_until_reset(job, "Daily embedding budget used")
+                self._pause_until_reset(job, "Daily limit for processing new notes reached")
                 return
             try:
                 self.vectors.add_chunks(part)
             except LLMQuotaExhaustedError:
-                self._pause_until_reset(job, "Daily embedding limit reached")
+                self._pause_until_reset(job, "Daily limit for processing new notes reached")
                 return
             except _RETRYABLE as exc:
                 delay = max(5.0, float(exc.retry_after or 30.0))
                 job.state, job.retry_at = "paused", self._clock() + delay
-                job.message = f"Gemini is busy; retrying in {int(delay)} s."
+                job.message = f"The AI service is busy; retrying in {int(delay)} s."
                 log.info("index_job_retry", doc_id=job.doc_id[:12], seconds=delay)
                 return
             except LLMError as exc:

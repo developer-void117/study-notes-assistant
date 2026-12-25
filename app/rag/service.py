@@ -4,6 +4,7 @@ Streaming is the single code path; the non-streaming :meth:`RAGService.answer`
 just collects the events. Event types (JSON-serialisable dicts):
 
 - ``{"type": "sources", "sources": [...]}``  candidate sources (sent first)
+- ``{"type": "notes", "notes": {...}}``        study notes only: file, pages covered
 - ``{"type": "delta", "text": "..."}``         answer text, incrementally
 - ``{"type": "done", "status": ..., "cached": bool, "sources": [...cited], "usage": {...}}``
 - ``{"type": "error", "code": ..., "message": ..., "retry_after": ...}``
@@ -16,19 +17,23 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from app.config import Settings
+from app.ingestion.registry import DocumentRegistry
 from app.llm.base import LLMClient, LLMError, LLMNotConfiguredError, LLMQuotaExhaustedError
 from app.llm.cache import AnswerCache
 from app.llm.limiter import DailyRequestCounter
 from app.logging_config import get_logger
 from app.rag.prompt import (
     NOT_FOUND_MESSAGE,
+    NOTES_PROMPT_VERSION,
+    NOTES_SYSTEM_PROMPT,
     PROMPT_VERSION,
     SYSTEM_PROMPT,
+    build_notes_prompt,
     build_prompt,
     cited_numbers,
     is_not_found,
@@ -96,8 +101,10 @@ class RAGService:
         cache: AnswerCache,
         counter: DailyRequestCounter,
         llm_factory: Callable[[], LLMClient],
+        registry: DocumentRegistry | None = None,
     ) -> None:
         self.settings = settings
+        self.registry = registry  # needed for study notes (whole documents)
         self.retriever = retriever
         self.cache = cache
         self.counter = counter
@@ -191,23 +198,10 @@ class RAGService:
         if self.counter.is_exhausted():
             yield self._error(LLMQuotaExhaustedError(self.counter.limit_message()))
             return
-        prompt = build_prompt(question, chunks)
-        parts: list[str] = []
-        usage: dict[str, int] = {}
-        finish: str | None = None
-        try:
-            for piece in self.llm.stream(SYSTEM_PROMPT, prompt):
-                if piece.text:
-                    parts.append(piece.text)
-                    yield {"type": "delta", "text": piece.text}
-                if piece.usage is not None:
-                    usage = asdict(piece.usage)
-                    finish = piece.finish_reason
-        except LLMError as exc:
-            yield self._error(exc)
+        streamed = yield from self._stream_llm(SYSTEM_PROMPT, build_prompt(question, chunks))
+        if streamed is None:
             return
-
-        answer = "".join(parts).strip()
+        answer, usage, finish = streamed
         if is_not_found(answer):
             status: Status = "not_found"
             cited: list[Source] = []
@@ -223,7 +217,111 @@ class RAGService:
             self.cache.set(key, answer, {"status": status, "sources": cited_dicts})
         yield self._done(status, False, cited_dicts, usage, started)
 
+    # ------------------------------------------------------------------ study notes
+    def stream_notes(self, doc_id: str) -> Iterator[Event]:
+        """Yield study-notes events for one whole document (see module docstring).
+
+        Unlike questions there is no retrieval and no relevance gate: the document's text
+        is sent page by page, up to ``NOTES_MAX_INPUT_TOKENS`` (and never more than fits
+        the per-minute budget). One answer request; cached per document.
+        """
+        started = time.perf_counter()
+        doc = self.registry.get_document(doc_id) if self.registry is not None else None
+        if doc is None:
+            yield {
+                "type": "error",
+                "code": "unknown_document",
+                "message": "That document is no longer in your library.",
+                "retry_after": None,
+            }
+            return
+        budget = min(self.settings.notes_max_input_tokens, int(self.settings.gemini_tpm * 0.6))
+        pages: dict[int, list[str]] = {}
+        used_ids: list[str] = []
+        spent = 0
+        for chunk in self.registry.iter_chunks(doc_id):  # type: ignore[union-attr]
+            cost = len(chunk.text) // 4 + 8
+            if used_ids and spent + cost > budget:
+                break
+            pages.setdefault(chunk.page, []).append(chunk.text)
+            used_ids.append(chunk.chunk_id)
+            spent += cost
+        ordered = sorted(pages.items())
+        if not ordered:
+            yield self._done("not_found", False, [], {}, started)
+            return
+        first, last = ordered[0][0], ordered[-1][0]
+        covered = f"{first}-{last}" if first != last else str(first)
+        info = {
+            "doc_id": doc_id,
+            "file": doc.filename,
+            "pages": covered,
+            "total_pages": doc.num_pages,
+            "truncated": len(used_ids) < doc.num_chunks,
+        }
+        yield {"type": "sources", "sources": []}
+        yield {"type": "notes", "notes": info}
+
+        key = AnswerCache.make_key(
+            f"notes:{doc_id}:{budget}", used_ids, self.settings.gemini_model, NOTES_PROMPT_VERSION
+        )
+        hit = self._from_cache(key, started)
+        if hit:
+            yield from hit
+            return
+        lock = self._flight_lock(key)
+        acquired = lock.acquire(timeout=self.settings.gemini_timeout_seconds * 4)
+        try:
+            hit = self._from_cache(key, started)
+            if hit:
+                yield from hit
+                return
+            if self.counter.is_exhausted():
+                yield self._error(LLMQuotaExhaustedError(self.counter.limit_message()))
+                return
+            prompt = build_notes_prompt(
+                doc.filename, [(p, "\n".join(texts)) for p, texts in ordered], covered
+            )
+            streamed = yield from self._stream_llm(
+                NOTES_SYSTEM_PROMPT, prompt, self.settings.notes_max_output_tokens
+            )
+            if streamed is None:
+                return
+            notes, usage, finish = streamed
+            if finish in (None, "STOP", "MAX_TOKENS"):
+                self.cache.set(key, notes, {"status": "answered", "sources": []})
+            log.info("notes_done", pages=covered, truncated=info["truncated"])
+            yield self._done("answered", False, [], usage, started)
+        finally:
+            if acquired:
+                self._release_flight(key, lock)
+
     # ------------------------------------------------------------------ helpers
+    def _stream_llm(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> Generator[Event, None, tuple[str, dict[str, int], str | None] | None]:
+        """Stream deltas; return ``(text, usage, finish_reason)``, or None after an error event."""
+        parts: list[str] = []
+        usage: dict[str, int] = {}
+        finish: str | None = None
+        try:
+            stream = (
+                self.llm.stream(system, prompt, max_output_tokens)
+                if max_output_tokens
+                else self.llm.stream(system, prompt)
+            )
+            for piece in stream:
+                if piece.text:
+                    parts.append(piece.text)
+                    yield {"type": "delta", "text": piece.text}
+                if piece.usage is not None:
+                    usage = asdict(piece.usage)
+                    finish = piece.finish_reason
+        except LLMError as exc:
+            yield self._error(exc)
+            return None
+        return "".join(parts).strip(), usage, finish
+
     def _done(
         self,
         status: Status,

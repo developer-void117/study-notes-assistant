@@ -12,6 +12,7 @@ applied here instead:
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterator
 from dataclasses import asdict
@@ -22,7 +23,7 @@ from limits.storage import MemoryStorage
 from limits.strategies import MovingWindowRateLimiter
 from pydantic import ValidationError
 
-from app.api.schemas import AskRequest
+from app.api.schemas import DOC_ID_PATTERN, AskRequest
 from app.config import Settings
 from app.container import Container
 from app.ingestion.loader import IngestionError
@@ -91,6 +92,21 @@ class LocalBackend:
             log.exception("ingest_failed")
             raise ApiError(500, "The server had a problem. Please try again.") from exc
         return dict(result.__dict__)
+
+    def delete_document(self, doc_id: str, end_user_ip: str | None = None) -> None:
+        """Delete a document everywhere (same limits as uploads)."""
+        self._check_rate("ingest", self._ingest_limits, end_user_ip)
+        if not re.fullmatch(DOC_ID_PATTERN, doc_id) or not self.container.delete_document(doc_id):
+            raise ApiError(404, "That document is no longer in your library.")
+
+    def notes_stream(self, doc_id: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+        """Study notes for one document, as events (same limits as questions)."""
+        self._check_rate("ask", self._ask_limits, end_user_ip)
+        try:
+            yield from self.container.rag.stream_notes(doc_id)
+        except Exception:
+            log.exception("notes_stream_failed")
+            yield {"type": "error", "code": "internal", "message": "Something went wrong."}
 
     def ask_stream(self, question: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
         """Answer events, exactly like the API's NDJSON stream."""

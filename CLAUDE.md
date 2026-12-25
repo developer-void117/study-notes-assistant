@@ -29,7 +29,7 @@ citations (file + page). Python 3.11.
 | LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |
 | RAG        | `app/rag/`          | prompt building + retrieve → gate → generate. |
 | API        | `app/api/`          | FastAPI, X-API-Key auth, slowapi rate limits. |
-| UI         | `ui/streamlit_app.py` | Talks to the API, or runs the pipeline in-process (`APP_MODE=embedded`, `ui/local_backend.py`, for Streamlit Community Cloud). |
+| UI         | `ui/streamlit_app.py` | Chat with + attachments, "make notes" intents (`ui/intents.py`), library with notes/delete. Talks to the API, or runs the pipeline in-process (`APP_MODE=embedded`, `ui/local_backend.py`, for Streamlit Community Cloud). User-facing text says "AI", never the provider name. |
 
 ## Rules of the road
 
@@ -44,6 +44,8 @@ citations (file + page). Python 3.11.
 - Type hints and docstrings on all public functions; use `structlog` loggers
   (`get_logger(__name__)`), not `print`, in app code.
 - Clients get generic error messages; full details go to server logs only.
+- **UI automation (Playwright, screenshots) only against a throwaway `DATA_DIR`**, never
+  the real `data/` folder: it can click destructive buttons (BUG-027).
 - Pin dependencies: edit `requirements*.in`, then re-lock with `make lock`.
 
 ## Commands

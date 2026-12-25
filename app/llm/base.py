@@ -55,21 +55,21 @@ class LLMNotConfiguredError(LLMError):
     """No API key / model configured."""
 
     code = "llm_not_configured"
-    user_message = "The answer service is not configured (missing Gemini API key)."
+    user_message = "The AI service is not configured yet. Ask the app owner to add the API key."
 
 
 class LLMAuthError(LLMError):
     """The provider rejected the API key."""
 
     code = "llm_auth"
-    user_message = "The Gemini API key was rejected. Check GEMINI_API_KEY."
+    user_message = "The AI service rejected the app's API key. Ask the app owner to check it."
 
 
 class LLMModelError(LLMError):
     """Model does not exist or is not available on this (free) tier."""
 
     code = "llm_model"
-    user_message = "The configured Gemini model is not available for this API key."
+    user_message = "The AI model set for this app is not available. Ask the app owner to check it."
 
 
 class LLMRateLimitError(LLMError):
@@ -107,9 +107,13 @@ class LLMClient(ABC):
     model: str
 
     @abstractmethod
-    def generate(self, system: str, prompt: str) -> LLMResponse:
-        """Return a complete answer."""
+    def generate(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> LLMResponse:
+        """Return a complete answer (``max_output_tokens`` overrides the default cap)."""
 
     @abstractmethod
-    def stream(self, system: str, prompt: str) -> Iterator[LLMChunk]:
+    def stream(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> Iterator[LLMChunk]:
         """Yield the answer incrementally; the last chunk carries usage."""

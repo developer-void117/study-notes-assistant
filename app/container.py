@@ -97,7 +97,7 @@ class Container:
             s.gemini_embed_rpd,
             s.gemini_reset_timezone,
             s.display_timezone,
-            label="Daily limit reached (embeddings)",
+            label="Daily limit reached (AI search)",  # user-facing: no vendor or jargon
             # Locally it has its own file; in one shared database it needs its own table.
             table="embed_daily_usage" if self.database is not None else "daily_usage",
         )
@@ -139,6 +139,26 @@ class Container:
     def background_pipeline(self) -> IngestionPipeline:
         """Ingestion for the API / UI: keyword-searchable at once, vectors in the background."""
         return IngestionPipeline(self.settings, self.registry, background=self.indexer)
+
+    def delete_document(self, doc_id: str) -> bool:
+        """Delete a document everywhere: indexing job, vectors, chunks, stored PDF.
+
+        Returns False if it was not in the library. Generated answers that cited it stay
+        in the answer cache but can no longer be reached (their key includes chunk ids
+        that retrieval will never return again).
+        """
+        self.indexer.cancel(doc_id)
+        removed = self.registry.delete_document(doc_id)
+        if removed is None:
+            return False
+        record, chunk_ids = removed
+        try:
+            self.vector_store.delete_chunks(chunk_ids)
+        except Exception:  # registry is the source of truth; resync ignores orphans
+            log.exception("vector_delete_failed", doc_id=doc_id[:12])
+        (self.settings.upload_dir / record.stored_name).unlink(missing_ok=True)
+        log.info("document_deleted", doc_id=doc_id[:12], chunks=len(chunk_ids))
+        return True
 
     # ------------------------------------------------------------------ LLM / RAG
     @cached_property
@@ -195,5 +215,10 @@ class Container:
     def rag(self) -> RAGService:
         """The question-answering service."""
         return RAGService(
-            self.settings, self.retriever, self.answer_cache, self.usage_counter, self.make_llm
+            self.settings,
+            self.retriever,
+            self.answer_cache,
+            self.usage_counter,
+            self.make_llm,
+            registry=self.registry,
         )

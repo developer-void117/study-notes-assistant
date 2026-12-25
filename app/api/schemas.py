@@ -45,6 +45,17 @@ class AskRequest(BaseModel):
         return cleaned
 
 
+DOC_ID_PATTERN = r"^[0-9a-f]{64}$"  # sha256 of the PDF bytes
+
+
+class NotesRequest(BaseModel):
+    """POST /notes body: study notes for one whole document (always streamed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(pattern=DOC_ID_PATTERN, examples=["0" * 64])
+
+
 class SourceOut(BaseModel):
     """A citation."""
 

@@ -70,6 +70,7 @@ def make_client(
         container.answer_cache,
         container.usage_counter,
         lambda: GeminiClient(settings, guard, sdk_client=fake),
+        registry=container.registry,
     )
     return TestClient(create_app(settings, container)), container, fake
 
@@ -313,7 +314,7 @@ def test_usage_reports_counts_and_reset_time(tmp_path: Path) -> None:
         (
             LLMQuotaExhaustedError("Daily limit reached (embeddings)"),
             "paused",
-            "Daily embedding limit reached",
+            "Daily limit for processing new notes reached",
         ),
         (LLMNotConfiguredError("GEMINI_API_KEY is not set"), "failed", "not configured"),
     ],

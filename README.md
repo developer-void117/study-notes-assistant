@@ -76,9 +76,9 @@ flowchart LR
 | Retrieval | [app/retrieval/](app/retrieval/) | Chroma + BM25 → RRF → top-k with similarity gate; query and result caches. |
 | LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
 | RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
-| API | [app/api/](app/api/) | `/health`, `/ingest`, `/ask`, `/usage`, `/documents`. |
+| API | [app/api/](app/api/) | `/health`, `/ingest`, `/ask`, `/notes`, `/usage`, `/documents`, `DELETE /documents/{id}`. |
 | Storage | [app/db.py](app/db.py), [app/retrieval/pg_vector_store.py](app/retrieval/pg_vector_store.py) | One SQL layer for SQLite (local) and Postgres + pgvector (cloud, `DATABASE_URL`). |
-| UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Upload with live indexing progress, streamed answers, sources, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
+| UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Chat with a + button for PDFs, "make notes" requests ([ui/intents.py](ui/intents.py)), streamed answers and sources, library with notes/delete, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
 | Eval | [eval/](eval/) | 20 labelled questions + 3 out-of-scope ones; hit-rate@5, MRR, gate sweep. |
 
 ## Quick start (local)
@@ -131,12 +131,19 @@ Or with Docker: `docker compose up -d --build`, then open <http://localhost:8501
 
 ## Using it
 
-- **Upload** PDFs from the sidebar (max 20 MB, 300 pages, not encrypted, must contain text).
-  Re-uploading an unchanged file is skipped instantly.
+- **Attach** PDFs with the **+** in the message box, one or several at once (max 20 MB,
+  300 pages, not encrypted, must contain text). Re-uploading an unchanged file is skipped
+  instantly.
 - **Ask** a question. The answer streams in with `[1]`-style citations; expand *Sources* to
   see each file, page and the passage used.
-- The **sidebar** shows today's Gemini requests used and remaining, cache hits and the reset
-  time in IST.
+- **Make notes:** type "make notes on it" after attaching, "summarise os notes", or use a
+  document's ⋮ menu. You get structured study notes for the whole document (key concepts,
+  formulas, a quick review), each point citing its page, with a *Download notes* button.
+  Notes are cached, so asking again costs nothing.
+- **Delete** a document from its ⋮ menu: tick "Yes, delete this file", then *Delete*. The
+  PDF, its chunks and its vectors are removed.
+- The **sidebar** shows today's AI answers left, uploads and search usage, and the reset
+  time in IST. The interface says "AI" and never names the model provider.
 
 Command-line equivalents, handy for debugging:
 
@@ -156,6 +163,8 @@ All endpoints except `/health` need the `X-API-Key` header.
 | `GET /health` | Liveness | unlimited |
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |
 | `POST /ask` | `{"question": "..."}`; NDJSON stream with `Accept: application/x-ndjson`, else JSON | 10/minute, 200/day |
+| `POST /notes` | `{"doc_id": "<64 hex>"}`; NDJSON stream of study notes for the whole document | same as `/ask` |
+| `DELETE /documents/{doc_id}` | Removes the PDF, its chunks and vectors; 404 if unknown | same as `/ingest` |
 | `GET /usage` | Gemini answer and embedding requests used/remaining, cache hits, reset time | default |
 | `GET /documents` | Ingested documents | default |
 
@@ -430,7 +439,10 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 - **Text PDFs only:** no OCR for scanned pages; images, formulas and tables come through
   as pypdf extracts them (sometimes jumbled).
 - **One shared library:** all users see the same documents and share one Gemini quota.
-  There are no per-user accounts or document deletion in the UI.
+  There are no per-user accounts, so anyone with the password can delete any document.
+- **Notes on long documents are partial:** notes read at most `NOTES_MAX_INPUT_TOKENS`
+  (default 100k, capped at 60% of `GEMINI_TPM`); beyond that the app says which pages were
+  covered.
 - **Single process:** rate limits and in-memory caches live in one process. Running several
   replicas would need Redis for the limits (storage can already be shared through Postgres).
 - **Streamlit Community Cloud:** the app sleeps after 12 hours without visitors (about 30 s to
@@ -455,7 +467,7 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Challenges faced
 
-Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (24 entries), where every bug is recorded with
+Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (30 entries), where every bug is recorded with
 its root cause, fix, regression test and lesson.
 
 - **A threshold that looked fine but wasn't (BUG-013).** The first "Not found" threshold
@@ -494,6 +506,10 @@ its root cause, fix, regression test and lesson.
   printing every input, password included, in the validation error, and that had been true
   for the Gemini key since stage 0. Settings now hide inputs in errors, and logs also scrub
   connection-string passwords, including in third-party warnings.
+- **A screenshot run deleted real documents (BUG-027).** UI automation for the new delete
+  feature ran against the real local data folder, and one click removed a user's PDF. Delete
+  now needs a ticked checkbox plus a separate click (one click can't do it, tested), and UI
+  automation only ever runs against a throwaway `DATA_DIR`.
 - **Tests that could have called Gemini for real (BUG-021).** Moving indexing to a
   background thread created a code path the test doubles didn't cover. Every test now runs
   with a guard that makes creating a real Gemini client fail.

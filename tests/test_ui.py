@@ -101,6 +101,7 @@ def _app(monkeypatch: pytest.MonkeyPatch, **env: str):  # type: ignore[no-untype
     import streamlit as st
 
     st.cache_resource.clear()  # the backend is cached per process; tests switch modes
+    st.cache_data.clear()  # cached library and usage would leak between tests
     return AppTest.from_file(str(ROOT / "ui" / "streamlit_app.py"), default_timeout=30)
 
 
@@ -155,3 +156,40 @@ def test_hosted_secrets_reach_the_settings(monkeypatch: pytest.MonkeyPatch) -> N
         assert at.text_input[0].label == "Password"  # the gate is on: the secret was read
     finally:
         os.environ.pop("UI_PASSWORD", None)
+
+
+def test_delete_needs_checkbox_and_confirm_not_one_click(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression test for BUG-027: one click on a document's Delete must never delete it."""
+    from app.ingestion.registry import DocumentRecord, DocumentRegistry
+
+    def widget(items, key: str):  # type: ignore[no-untyped-def]
+        """Find by key across the whole tree (popover and dialog contents included)."""
+        return next(w for w in items if w.key == key)
+
+    data = tmp_path / "data"
+    data.mkdir()
+    registry = DocumentRegistry(data / "app.sqlite3")
+    doc_id = "e" * 64
+    registry.add_document(
+        DocumentRecord(doc_id, "lecture.pdf", "x.pdf", 3, 0, "2026-12-26T00:00:00+00:00"), []
+    )
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(data)).run()
+    assert not at.exception
+
+    widget(at.button, f"d_{doc_id}").click().run()  # the menu's Delete only opens the dialog
+    assert not at.exception
+    assert at.session_state["delete_request"] == doc_id
+    assert registry.get_document(doc_id) is not None
+    confirm = widget(at.button, f"confirm_del_{doc_id}")
+    assert confirm.disabled  # disabled until the box is ticked
+
+    at.run()  # an unrelated rerun (e.g. the progress fragment) deletes nothing either
+    assert registry.get_document(doc_id) is not None
+
+    widget(at.checkbox, f"sure_{doc_id}").check().run()
+    widget(at.button, f"confirm_del_{doc_id}").click().run()
+    assert not at.exception
+    assert registry.get_document(doc_id) is None
+    assert "delete_request" not in at.session_state

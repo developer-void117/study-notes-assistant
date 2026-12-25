@@ -13,3 +13,37 @@ showErrorDetails = "none"     # never show tracebacks to users
 
 [runner]
 magicEnabled = false
+
+# --- Look and feel: one indigo palette in light and dark (follows the visitor's system) ---
+[theme]
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono&display=swap"
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+baseRadius = "medium"
+buttonRadius = "medium"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#4F46E5"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6FB"
+textColor = "#111827"
+linkColor = "#4338CA"
+borderColor = "#E3E7F0"
+
+[theme.light.sidebar]
+backgroundColor = "#F8F9FC"
+secondaryBackgroundColor = "#EEF1F8"
+
+[theme.dark]
+primaryColor = "#818CF8"
+backgroundColor = "#0B1020"
+secondaryBackgroundColor = "#161C2E"
+textColor = "#E6E9F2"
+linkColor = "#A5B4FC"
+borderColor = "#262E45"
+
+[theme.dark.sidebar]
+backgroundColor = "#0F1528"
+secondaryBackgroundColor = "#1A2136"

@@ -150,6 +150,10 @@ def test_pgvector_store_search_similarities_and_resync(db: Database, pg_settings
     store.search("How does paging use frames?", 2)
     assert embedder.query_calls == 2  # repeated query embedding came from the cache
 
+    store.delete_chunks(["b-0", "unknown"])  # a deleted document
+    assert store.count() == 2 and store.version == 2
+    assert store.missing_chunk_ids(["b-0", "b-1"]) == {"b-0"}
+
 
 def test_pgvector_table_and_literal() -> None:
     settings = Settings(_env_file=None)  # type: ignore[call-arg]

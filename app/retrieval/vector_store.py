@@ -107,7 +107,18 @@ class BaseVectorStore:
             self.add_chunks(missing)
         return len(missing)
 
+    def delete_chunks(self, chunk_ids: Sequence[str]) -> None:
+        """Remove vectors (a deleted document). Unknown ids are ignored."""
+        if not chunk_ids:
+            return
+        self._delete(list(chunk_ids))
+        self.version += 1
+        log.info("vectors_deleted", count=len(chunk_ids))
+
     # ------------------------------------------------------------------ per backend
+    def _delete(self, chunk_ids: list[str]) -> None:
+        raise NotImplementedError
+
     def _upsert(self, chunks: Sequence[Chunk], vectors: list[list[float]]) -> None:
         raise NotImplementedError
 
@@ -173,6 +184,10 @@ class VectorStore(BaseVectorStore):
 
     def _known_ids(self) -> set[str]:
         return set(self._collection.get(include=[])["ids"])
+
+    def _delete(self, chunk_ids: list[str]) -> None:
+        for start in range(0, len(chunk_ids), _UPSERT_BATCH):
+            self._collection.delete(ids=chunk_ids[start : start + _UPSERT_BATCH])
 
     def search(self, query: str, k: int) -> list[tuple[str, float]]:
         """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""

@@ -224,13 +224,13 @@ class GeminiClient(GeminiBase, LLMClient):
         super().__init__(settings, guard, sdk_client, sleep, jitter, max_retries)
 
     # -- config
-    def _config(self, system: str) -> Any:
+    def _config(self, system: str, max_output_tokens: int | None = None) -> Any:
         from google.genai import types
 
         s = self.settings
         kwargs: dict[str, Any] = {
             "system_instruction": system,
-            "max_output_tokens": s.gemini_max_output_tokens,
+            "max_output_tokens": max_output_tokens or s.gemini_max_output_tokens,
             "temperature": s.gemini_temperature,
         }
         if s.gemini_thinking_budget is not None and supports_thinking_budget(self.model):
@@ -239,9 +239,12 @@ class GeminiClient(GeminiBase, LLMClient):
             )
         return types.GenerateContentConfig(**kwargs)
 
-    def estimate_tokens(self, system: str, prompt: str) -> int:
-        """Rough upper bound for the TPM bucket (~4 chars/token + max output)."""
-        return (len(system) + len(prompt)) // 4 + self.settings.gemini_max_output_tokens
+    def estimate_tokens(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> int:
+        """Rough upper bound for the TPM limit (~4 chars/token + max output)."""
+        output = max_output_tokens or self.settings.gemini_max_output_tokens
+        return (len(system) + len(prompt)) // 4 + output
 
     def _attempts(self, estimate: int) -> Iterator[int]:
         """Yield attempt numbers; the guard runs before each (retries cost quota too)."""
@@ -265,10 +268,12 @@ class GeminiClient(GeminiBase, LLMClient):
         )
 
     # -- public API
-    def generate(self, system: str, prompt: str) -> LLMResponse:
+    def generate(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> LLMResponse:
         """One-shot generation with quota protection and retries."""
-        estimate = self.estimate_tokens(system, prompt)
-        config = self._config(system)
+        estimate = self.estimate_tokens(system, prompt, max_output_tokens)
+        config = self._config(system, max_output_tokens)
         for attempt in self._attempts(estimate):
             started = time.perf_counter()
             try:
@@ -289,10 +294,12 @@ class GeminiClient(GeminiBase, LLMClient):
             return LLMResponse(text=text, usage=usage, finish_reason=finish)
         raise LLMError("retries exhausted")  # pragma: no cover - loop always returns/raises
 
-    def stream(self, system: str, prompt: str) -> Iterator[LLMChunk]:
+    def stream(
+        self, system: str, prompt: str, max_output_tokens: int | None = None
+    ) -> Iterator[LLMChunk]:
         """Streamed generation. Retries only happen before the first token is sent."""
-        estimate = self.estimate_tokens(system, prompt)
-        config = self._config(system)
+        estimate = self.estimate_tokens(system, prompt, max_output_tokens)
+        config = self._config(system, max_output_tokens)
         for attempt in self._attempts(estimate):
             started = time.perf_counter()
             sent_any = False

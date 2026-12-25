@@ -27,6 +27,66 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-030: Usage counts in the header and sidebar lagged one action behind
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: right after study notes were generated, the sidebar still said "200 answers left today".
+- Error: none (stale display).
+- Root cause: the usage cache was cleared after streaming, but the header and sidebar had already been drawn earlier in the same run.
+- Fix: `handle_submit` and `run_pending` call `st.rerun()` after clearing the cache (ui/streamlit_app.py).
+- Regression test: none, because AppTest cannot stream from the AI service without a live backend; checked in a sandbox browser (count went 200 → 198 right after an answer).
+- Lesson: anything drawn above the chat needs a rerun after the chat changes state.
+
+## BUG-029: UI tests leaked the cached library between tests
+- Date: 2026-12-26
+- Stage: tests
+- Symptom: the new delete test passed alone but failed after the other UI tests.
+- Error: `KeyError: 'd_eeee…'` (the document's menu button was missing)
+- Root cause: `cached_documents` (st.cache_data) is per process; an earlier embedded-mode test cached an empty library.
+- Fix: the `_app` helper in tests/test_ui.py now also calls `st.cache_data.clear()`.
+- Regression test: tests/test_ui.py::test_delete_needs_checkbox_and_confirm_not_one_click (runs after the other page tests).
+- Lesson: clear every Streamlit cache, not only cache_resource, between AppTest runs.
+
+## BUG-028: The document menu stayed open on top of the delete dialog
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: after clicking Delete in a document's ⋮ menu, the menu stayed open over the confirmation dialog and covered its checkbox.
+- Error: none (visual).
+- Root cause: Streamlit popovers stay open across reruns, and setting their keyed state does not close them in 1.68.
+- Fix: the modal dialog was replaced by an inline confirmation that takes the place of that row's menu, so the menu is no longer drawn (ui/streamlit_app.py `document_row`, `confirm_delete`).
+- Regression test: tests/test_ui.py::test_delete_needs_checkbox_and_confirm_not_one_click; screenshots in a sandbox.
+- Lesson: avoid stacking a modal on top of a popover; put the confirmation where the action was.
+
+## BUG-027: Real user documents were deleted during a UI screenshot run (data loss)
+- Date: 2026-12-26
+- Stage: UI / tests
+- Symptom: while taking screenshots of the new delete feature, the automation ran against the user's real local app and data folder. One click on a document's menu "Delete" (meant only to photograph the confirmation dialog) removed "OPPE 25T3 (1).pdf" with no dialog visible. Later the two sample documents were also gone (generation counter at 6); that second loss could not be attributed.
+- Error: none; the library showed "Library · 2" right after the click.
+- Root cause: two failures. (1) Process: destructive UI automation pointed at real data instead of a sandbox `DATA_DIR`. (2) Design: deleting needed only one confirm click in a dialog opened from inside a popover, with keyless dialog buttons; a single stray or replayed click could reach it. The exact one-click path could not be reproduced in a sandbox afterwards.
+- Fix: delete now needs two deliberate actions and a matching request: the menu only sets `delete_request`; an inline confirmation shows a "Yes, delete this file" checkbox, and the per-document keyed Delete button stays disabled until it is ticked. The deletion also checks that the request is for this document (ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_delete_needs_checkbox_and_confirm_not_one_click (one click deletes nothing, an idle rerun deletes nothing, the button is disabled until the tick).
+- Lesson: never run UI automation that touches destructive controls against real data; always use a throwaway `DATA_DIR`. Destructive actions need a confirmation that one click cannot satisfy.
+
+## BUG-026: Two tests still expected the old quota wording
+- Date: 2026-12-26
+- Stage: tests
+- Symptom: after user-facing messages stopped naming the AI provider and "embeddings", two tests failed.
+- Error: `assert "budget" in ...` / `"Daily embedding limit reached"` not found
+- Root cause: the tests matched exact message text that was deliberately reworded.
+- Fix: tests/test_indexing.py and tests/test_api.py now expect "processing new notes".
+- Regression test: the updated tests themselves.
+- Lesson: when rewording user-facing text, grep the tests for the old phrases first.
+
+## BUG-025: Page header hidden under Streamlit's fixed top bar
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: in screenshots the app title was cut off at the top on desktop, and on phones the page opened scrolled down.
+- Error: none (measured: hero top at 40px under a 60px fixed header).
+- Root cause: the redesign reduced the main block's top padding below the height of Streamlit's fixed header.
+- Fix: padding-top 4.5rem on desktop and 4.25rem on phones (ui/streamlit_app.py CSS).
+- Regression test: none, because layout needs a real browser; checked with Playwright screenshots at 1440×900 and 390×844.
+- Lesson: measure element positions in a browser after layout changes instead of judging by eye.
+
 ## BUG-024: Settings validation errors could echo secrets (API keys, DATABASE_URL password)
 - Date: 2026-12-25
 - Stage: security

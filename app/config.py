@@ -79,6 +79,16 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=PROJECT_ROOT / "data")
 
     # --- Gemini embeddings (separate free-tier quota from generation) ---
+    notes_max_output_tokens: int = Field(
+        default=3000, ge=256, le=8192, description="Length cap for generated study notes."
+    )
+    notes_max_input_tokens: int = Field(
+        default=100_000,
+        ge=2_000,
+        le=900_000,
+        description="Most document text sent for one set of notes (~200 pages). Kept well "
+        "under GEMINI_TPM so a single request always fits the per-minute budget.",
+    )
     gemini_embedding_model: str = Field(
         default="gemini-embedding-001",
         description=(

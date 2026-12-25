@@ -30,6 +30,7 @@ _SQL = {
     "present": "SELECT chunk_id FROM {table} WHERE {{in}}",
     "all_ids": "SELECT chunk_id FROM {table}",
     "count": "SELECT COUNT(*) FROM {table}",
+    "delete": "DELETE FROM {table} WHERE {{in}}",
 }
 
 
@@ -72,6 +73,11 @@ class PgVectorStore(BaseVectorStore):
                 self._sql["upsert"],
                 [(c.chunk_id, vector_literal(v)) for c, v in zip(chunks, vectors, strict=True)],
             )
+
+    def _delete(self, chunk_ids: list[str]) -> None:
+        sql = self.db.in_list(self._sql["delete"], "chunk_id")
+        with self.db.connect() as conn:
+            conn.execute(sql, (self.db.list_param(chunk_ids),))
 
     def _known_ids(self) -> set[str]:
         with self.db.connect() as conn:

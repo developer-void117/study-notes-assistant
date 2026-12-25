@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+import re
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -21,11 +22,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.ratelimit import build_limiter, rate_limit_handler
 from app.api.schemas import (
+    DOC_ID_PATTERN,
     AskRequest,
     AskResponse,
     DocumentOut,
     HealthResponse,
     IngestResponse,
+    NotesRequest,
     SourceOut,
     UsageResponse,
 )
@@ -151,6 +154,27 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             return JSONResponse(payload.model_dump(), status_code=503)
         return payload
 
+    @app.post("/notes", dependencies=auth, tags=["notes"], response_model=None)
+    @limiter.limit(lambda: settings.ask_rate_limit)
+    async def notes(request: Request, body: NotesRequest) -> Any:
+        """Study notes for one whole document, streamed as NDJSON (one answer request)."""
+        return StreamingResponse(
+            _safe_events(lambda: container.rag.stream_notes(body.doc_id)),
+            media_type=NDJSON,
+            headers={"X-Accel-Buffering": "no"},
+        )
+
+    @app.delete("/documents/{doc_id}", dependencies=auth, tags=["notes"])
+    @limiter.limit(lambda: settings.ingest_rate_limit)
+    async def delete_document(request: Request, doc_id: str) -> dict[str, bool]:
+        """Delete a document: its chunks, vectors, indexing job and stored PDF."""
+        if not re.fullmatch(DOC_ID_PATTERN, doc_id):
+            raise HTTPException(status_code=404, detail="Document not found.")
+        deleted = await run_in_threadpool(container.delete_document, doc_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        return {"deleted": True}
+
     @app.get("/usage", response_model=UsageResponse, dependencies=auth, tags=["meta"])
     async def usage() -> UsageResponse:
         """Today's Gemini usage, cache hits and the reset time (IST)."""
@@ -193,9 +217,14 @@ def _retry_after(container: Container, code: str | None, retry_after: float | No
 
 
 def _safe_stream(container: Container, question: str) -> Iterator[bytes]:
+    """NDJSON answer lines for a question."""
+    return _safe_events(lambda: container.rag.stream_answer(question))
+
+
+def _safe_events(events: Callable[[], Iterator[dict[str, Any]]]) -> Iterator[bytes]:
     """NDJSON lines from the RAG service; unexpected errors become a generic error event."""
     try:
-        for event in container.rag.stream_answer(question):
+        for event in events():
             yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
     except Exception:
         log.exception("stream_failed")

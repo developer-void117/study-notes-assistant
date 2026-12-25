@@ -125,18 +125,28 @@ class ApiClient:
             headers=self._headers(end_user_ip),
         ).json()
 
+    def delete_document(self, doc_id: str, end_user_ip: str | None = None) -> None:
+        """DELETE /documents/{doc_id}."""
+        self._request("DELETE", f"/documents/{doc_id}", headers=self._headers(end_user_ip))
+
     def ask_stream(self, question: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
         """POST /ask (stream) and yield NDJSON events as dicts.
 
         Raises:
             ApiError: before any event if the request is rejected (401/422/429/...).
         """
+        return self._stream("/ask", {"question": question, "stream": True}, end_user_ip)
+
+    def notes_stream(self, doc_id: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+        """POST /notes and yield NDJSON events (study notes for one document)."""
+        return self._stream("/notes", {"doc_id": doc_id}, end_user_ip)
+
+    def _stream(
+        self, path: str, body: dict[str, Any], end_user_ip: str | None
+    ) -> Iterator[dict[str, Any]]:
         try:
             with self._http.stream(
-                "POST",
-                "/ask",
-                json={"question": question, "stream": True},
-                headers=self._headers(end_user_ip),
+                "POST", path, json=body, headers=self._headers(end_user_ip)
             ) as response:
                 if response.status_code >= 400:
                     response.read()
