@@ -1,8 +1,8 @@
 # Evaluation results
 
-- Date: 2026-12-25 17:25 UTC
+- Date: 2026-12-25 18:56 UTC
 - Questions: 20 (corpus: `eval/corpus/`, 2 PDFs, 9 pages)
-- Chunking: 500 tokens / 50 overlap; candidates: 20; context top 5
+- Chunking: 1000 tokens / 100 overlap; candidates: 20; context top 5
 - Embeddings: `gemini-embedding-001` (768-d)
 
 ## Retrieval (hit = expected file AND page in the top 5)
