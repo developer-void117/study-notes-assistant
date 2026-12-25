@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 
 from app.config import Settings
+from app.db import Database
 from app.ingestion.indexing import BackgroundIndexer
 from app.ingestion.pipeline import IngestionPipeline
 from app.ingestion.registry import DocumentRegistry
@@ -24,7 +26,7 @@ from app.rag.service import RAGService
 from app.retrieval.bm25 import BM25Index
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.retriever import Retriever
-from app.retrieval.vector_store import VectorStore
+from app.retrieval.vector_store import BaseVectorStore, VectorStore
 
 log = get_logger(__name__)
 
@@ -35,16 +37,37 @@ class Container:
 
     settings: Settings
 
+    # ------------------------------------------------------------------ storage
     @cached_property
-    def registry(self) -> DocumentRegistry:
-        """SQLite document + chunk registry."""
+    def database(self) -> Database | None:
+        """The shared cloud database (``DATABASE_URL``), or None for local SQLite files."""
+        url = self.settings.database_url
+        if url is None:
+            return None
+        log.info("storage_backend", backend="postgres")
+        return Database.postgres(url.get_secret_value())
+
+    def _db(self, sqlite_path: Path) -> Database | Path:
+        """Postgres when configured, else this store's own SQLite file."""
         self.settings.ensure_dirs()
-        return DocumentRegistry(self.settings.sqlite_path)
+        return self.database or sqlite_path
 
     @cached_property
-    def vector_store(self) -> VectorStore:
-        """Persistent vector store (the embedder is created on first use)."""
-        return VectorStore(self.settings, embedder_factory=lambda: self.embedder)
+    def registry(self) -> DocumentRegistry:
+        """Document + chunk registry."""
+        return DocumentRegistry(self._db(self.settings.sqlite_path))
+
+    @cached_property
+    def vector_store(self) -> BaseVectorStore:
+        """Persistent vector store: pgvector in the cloud, Chroma locally (lazy embedder)."""
+        if self.database is not None:
+            from app.retrieval.pg_vector_store import PgVectorStore
+
+            return PgVectorStore(self.settings, self.database, embedder_factory=self._get_embedder)
+        return VectorStore(self.settings, embedder_factory=self._get_embedder)
+
+    def _get_embedder(self) -> GeminiEmbedder:
+        return self.embedder
 
     def sync_vectors(self) -> int:
         """Embed any registered chunks without vectors, blocking (CLI). Returns how many."""
@@ -69,13 +92,14 @@ class Container:
     def embed_counter(self) -> DailyRequestCounter:
         """Persistent embedding requests-per-day counter (its own free-tier quota)."""
         s = self.settings
-        s.ensure_dirs()
         return DailyRequestCounter(
-            s.embed_usage_path,
+            self._db(s.embed_usage_path),
             s.gemini_embed_rpd,
             s.gemini_reset_timezone,
             s.display_timezone,
             label="Daily limit reached (embeddings)",
+            # Locally it has its own file; in one shared database it needs its own table.
+            table="embed_daily_usage" if self.database is not None else "daily_usage",
         )
 
     @cached_property
@@ -88,8 +112,7 @@ class Container:
     @cached_property
     def embedding_cache(self) -> EmbeddingCache:
         """Persistent embedding cache (survives restarts and re-indexing)."""
-        self.settings.ensure_dirs()
-        return EmbeddingCache(self.settings.sqlite_path)
+        return EmbeddingCache(self._db(self.settings.sqlite_path))
 
     @cached_property
     def embedder(self) -> GeminiEmbedder:
@@ -122,9 +145,8 @@ class Container:
     def usage_counter(self) -> DailyRequestCounter:
         """Persistent Gemini requests-per-day counter."""
         s = self.settings
-        s.ensure_dirs()
         return DailyRequestCounter(
-            s.sqlite_path, s.gemini_rpd, s.gemini_reset_timezone, s.display_timezone
+            self._db(s.sqlite_path), s.gemini_rpd, s.gemini_reset_timezone, s.display_timezone
         )
 
     @cached_property
@@ -137,7 +159,9 @@ class Container:
     @cached_property
     def answer_cache(self) -> AnswerCache:
         """Persistent answer cache."""
-        return AnswerCache(self.settings.sqlite_path, self.settings.answer_cache_ttl_seconds)
+        return AnswerCache(
+            self._db(self.settings.sqlite_path), self.settings.answer_cache_ttl_seconds
+        )
 
     def usage_payload(self) -> dict[str, object]:
         """Today's usage for GET /usage and the UI sidebar (same shape in both modes)."""

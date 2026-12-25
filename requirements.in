@@ -11,6 +11,10 @@ pypdf
 chromadb
 rank-bm25
 
+# Cloud storage (optional, used when DATABASE_URL is set): Neon Postgres + pgvector
+psycopg[binary]
+psycopg-pool
+
 # LLM: generation + embeddings
 google-genai
 

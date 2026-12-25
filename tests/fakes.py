@@ -86,17 +86,18 @@ def fake_vector(text: str, dim: int = 64) -> list[float]:
 class FakeEmbedder:
     """Stands in for ``GeminiEmbedder`` in vector-store / retrieval tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, dim: int = 64) -> None:
+        self.dim = dim
         self.document_calls = 0
         self.query_calls = 0
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         self.document_calls += 1
-        return [fake_vector(t) for t in texts]
+        return [fake_vector(t, self.dim) for t in texts]
 
     def embed_query(self, text: str) -> list[float]:
         self.query_calls += 1
-        return fake_vector(text)
+        return fake_vector(text, self.dim)
 
 
 @dataclass

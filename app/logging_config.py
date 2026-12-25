@@ -24,12 +24,22 @@ _SENSITIVE_KEY = re.compile(
 # Defence in depth: values that look like Google API keys are masked wherever they appear.
 # Two formats: classic "AIza..." keys and the newer "AQ." keys from AI Studio (BUG-018).
 _GOOGLE_KEY_VALUE = re.compile(r"AIza[0-9A-Za-z_\-]{30,}|\bAQ\.[0-9A-Za-z_\-]{30,}")
+# Database URLs / DSNs carry a password (DATABASE_URL): mask it, keep the rest readable.
+_URL_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+@", re.IGNORECASE)
+_DSN_PASSWORD = re.compile(r"(\bpassword\s*=\s*)('[^']*'|\S+)", re.IGNORECASE)
 REDACTED = "[REDACTED]"
+
+
+def redact_text(text: str) -> str:
+    """Mask API keys and connection-string passwords inside free text."""
+    text = _GOOGLE_KEY_VALUE.sub(REDACTED, text)
+    text = _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
+    return _DSN_PASSWORD.sub(rf"\1{REDACTED}", text)
 
 
 def _redact_value(value: Any) -> Any:
     if isinstance(value, str):
-        return _GOOGLE_KEY_VALUE.sub(REDACTED, value)
+        return redact_text(value)
     return value
 
 
@@ -56,6 +66,7 @@ NOISY_LOGGER_PREFIXES: tuple[str, ...] = (
     "huggingface_hub",
     "filelock",
     "chromadb",
+    "psycopg",  # also covers psycopg_pool
 )
 
 
@@ -63,10 +74,14 @@ class ThirdPartyNoiseFilter(logging.Filter):
     """Drop INFO/DEBUG records from third-party loggers; keep their warnings and errors."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Return False for low-level records from any noisy logger prefix."""
-        if record.levelno >= logging.WARNING:
-            return True
-        return not record.name.startswith(NOISY_LOGGER_PREFIXES)
+        """Drop low-level third-party records; scrub secrets from the ones that pass."""
+        if record.levelno < logging.WARNING and record.name.startswith(NOISY_LOGGER_PREFIXES):
+            return False
+        message = record.getMessage()
+        clean = redact_text(message)
+        if clean != message:  # e.g. a driver warning that quotes a connection string
+            record.msg, record.args = clean, None
+        return True
 
 
 def configure_logging(level: str = "INFO", json_logs: bool = False) -> None:

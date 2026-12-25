@@ -1,4 +1,4 @@
-"""Persistent answer cache (SQLite) so repeated questions cost zero Gemini quota.
+"""Persistent answer cache (SQLite or Postgres) so repeated questions cost zero Gemini quota.
 
 Key = sha256(normalised question + sorted retrieved chunk ids + model + prompt
 version). Including the chunk ids means the cache is automatically bypassed
@@ -10,25 +10,24 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import time
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.db import Database
 from app.ttl_cache import normalize_query
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS answer_cache (
-    key         TEXT PRIMARY KEY,
-    answer      TEXT NOT NULL,
-    payload     TEXT NOT NULL,     -- JSON: sources, status
-    created_at  REAL NOT NULL      -- unix seconds
-);
-CREATE INDEX IF NOT EXISTS idx_answer_cache_created ON answer_cache(created_at);
-"""
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS answer_cache (
+        key         TEXT PRIMARY KEY,
+        answer      TEXT NOT NULL,
+        payload     TEXT NOT NULL,     -- JSON: sources, status
+        created_at  {real} NOT NULL    -- unix seconds
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_answer_cache_created ON answer_cache(created_at)",
+)
 
 
 @dataclass(frozen=True)
@@ -41,26 +40,16 @@ class CachedAnswer:
 
 
 class AnswerCache:
-    """SQLite answer cache with a TTL (``ANSWER_CACHE_TTL_SECONDS``; 0 disables it)."""
+    """Answer cache with a TTL (``ANSWER_CACHE_TTL_SECONDS``; 0 disables it)."""
 
     def __init__(
-        self, db_path: Path, ttl_seconds: int, clock: Callable[[], float] = time.time
+        self, db: Database | Path, ttl_seconds: int, clock: Callable[[], float] = time.time
     ) -> None:
-        self.db_path = db_path
+        self.db = db if isinstance(db, Database) else Database.sqlite(db)
         self.ttl_seconds = ttl_seconds
         self._clock = clock
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        self.db.run_script([s.format(**self.db.types()) for s in _SCHEMA])
+        self._connect = self.db.connect
 
     @staticmethod
     def make_key(question: str, chunk_ids: Sequence[str], model: str, prompt_version: str) -> str:
@@ -98,7 +87,10 @@ class AnswerCache:
         now = self._clock()
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO answer_cache VALUES (?, ?, ?, ?)",
+                "INSERT INTO answer_cache (key, answer, payload, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET "
+                "answer = excluded.answer, payload = excluded.payload, "
+                "created_at = excluded.created_at",
                 (key, answer, json.dumps(payload), now),
             )
             conn.execute("DELETE FROM answer_cache WHERE created_at < ?", (now - self.ttl_seconds,))

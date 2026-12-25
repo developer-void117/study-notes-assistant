@@ -122,7 +122,8 @@ class IngestionPipeline:
 
         stored_name = f"{uuid.uuid4().hex}.pdf"
         stored_path = s.upload_dir / stored_name
-        stored_path.write_bytes(data)
+        if s.keep_uploads:  # the chunks are in the registry; the PDF copy is optional
+            stored_path.write_bytes(data)
         try:
             if self.background is None:
                 for indexer in self.indexers:

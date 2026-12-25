@@ -9,17 +9,16 @@
 
 from __future__ import annotations
 
-import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.db import Database, fill_identifier
 from app.llm.base import LLMQuotaExhaustedError, LLMRateLimitError
 from app.logging_config import get_logger
 
@@ -156,15 +155,27 @@ class UsageSnapshot:
         return max(0, self.requests_limit - self.requests_used)
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS daily_usage (
+_COUNTER_SQL = {
+    "schema": """CREATE TABLE IF NOT EXISTS {table} (
     day            TEXT PRIMARY KEY,   -- YYYY-MM-DD in the quota reset timezone
     requests       INTEGER NOT NULL DEFAULT 0,
     cache_hits     INTEGER NOT NULL DEFAULT 0,
     prompt_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens  INTEGER NOT NULL DEFAULT 0
-);
-"""
+)""",
+    "ensure_row": "INSERT INTO {table} (day) VALUES (?) ON CONFLICT (day) DO NOTHING",
+    # One conditional UPDATE is atomic in both SQLite and Postgres (row lock), so
+    # concurrent workers can never push the count past the limit.
+    "consume": "UPDATE {table} SET requests = requests + ? "
+    "WHERE day = ? AND requests + ? <= ? RETURNING requests",
+    "exhaust": "UPDATE {table} SET requests = CASE WHEN requests < ? THEN ? ELSE requests END "
+    "WHERE day = ?",
+    "cache_hit": "UPDATE {table} SET cache_hits = cache_hits + 1 WHERE day = ?",
+    "tokens": "UPDATE {table} SET prompt_tokens = prompt_tokens + ?, "
+    "output_tokens = output_tokens + ? WHERE day = ?",
+    "snapshot": "SELECT requests, cache_hits, prompt_tokens, output_tokens "
+    "FROM {table} WHERE day = ?",
+}
 
 
 class DailyRequestCounter:
@@ -172,30 +183,24 @@ class DailyRequestCounter:
 
     def __init__(
         self,
-        db_path: Path,
+        db: Database | Path,
         limit: int,
         reset_tz: str = "America/Los_Angeles",
         display_tz: str = "Asia/Kolkata",
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         label: str = "Daily limit reached",
+        table: str = "daily_usage",
     ) -> None:
-        self.db_path = db_path
+        self.db = db if isinstance(db, Database) else Database.sqlite(db)
+        self.table = table
+        self._sql = fill_identifier(_COUNTER_SQL, table=table)
         self.label = label
         self.limit = limit
         self.reset_tz = ZoneInfo(reset_tz)
         self.display_tz = ZoneInfo(display_tz)
         self._now = now
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        try:
-            yield conn
-        finally:
-            conn.close()
+        self.db.run_script([self._sql["schema"]])
+        self._connect = self.db.connect
 
     # -- time helpers
     def today(self) -> str:
@@ -229,50 +234,33 @@ class DailyRequestCounter:
         """
         day = self.today()
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")  # serialises concurrent workers
-            conn.execute("INSERT OR IGNORE INTO daily_usage (day) VALUES (?)", (day,))
-            cur = conn.execute(
-                "UPDATE daily_usage SET requests = requests + ? "
-                "WHERE day = ? AND requests + ? <= ?",
-                (n, day, n, self.limit),
-            )
-            if cur.rowcount == 0:
-                conn.execute("ROLLBACK")
-                raise LLMQuotaExhaustedError(self.limit_message())
-            used = conn.execute(
-                "SELECT requests FROM daily_usage WHERE day = ?", (day,)
-            ).fetchone()[0]
-            conn.execute("COMMIT")
-        return int(used)
+            conn.execute(self._sql["ensure_row"], (day,))
+            row = conn.execute(self._sql["consume"], (n, day, n, self.limit)).fetchone()
+        if row is None:
+            raise LLMQuotaExhaustedError(self.limit_message())
+        return int(row[0])
 
     def mark_exhausted(self) -> None:
         """Google reported its daily quota exhausted: stop calling until the reset."""
         day = self.today()
         with self._connect() as conn:
-            conn.execute("INSERT OR IGNORE INTO daily_usage (day) VALUES (?)", (day,))
-            conn.execute(
-                "UPDATE daily_usage SET requests = MAX(requests, ?) WHERE day = ?",
-                (self.limit, day),
-            )
+            conn.execute(self._sql["ensure_row"], (day,))
+            conn.execute(self._sql["exhaust"], (self.limit, self.limit, day))
         log.warning("daily_quota_marked_exhausted", day=day)
 
     def record_cache_hit(self) -> None:
         """Count an answer served from the cache (no Gemini call)."""
         day = self.today()
         with self._connect() as conn:
-            conn.execute("INSERT OR IGNORE INTO daily_usage (day) VALUES (?)", (day,))
-            conn.execute("UPDATE daily_usage SET cache_hits = cache_hits + 1 WHERE day = ?", (day,))
+            conn.execute(self._sql["ensure_row"], (day,))
+            conn.execute(self._sql["cache_hit"], (day,))
 
     def record_tokens(self, prompt_tokens: int, output_tokens: int) -> None:
         """Accumulate token usage for today."""
         day = self.today()
         with self._connect() as conn:
-            conn.execute("INSERT OR IGNORE INTO daily_usage (day) VALUES (?)", (day,))
-            conn.execute(
-                "UPDATE daily_usage SET prompt_tokens = prompt_tokens + ?, "
-                "output_tokens = output_tokens + ? WHERE day = ?",
-                (prompt_tokens, output_tokens, day),
-            )
+            conn.execute(self._sql["ensure_row"], (day,))
+            conn.execute(self._sql["tokens"], (prompt_tokens, output_tokens, day))
 
     # -- reads
     def is_exhausted(self) -> bool:
@@ -283,11 +271,7 @@ class DailyRequestCounter:
         """Today's usage."""
         day = self.today()
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT requests, cache_hits, prompt_tokens, output_tokens "
-                "FROM daily_usage WHERE day = ?",
-                (day,),
-            ).fetchone()
+            row = conn.execute(self._sql["snapshot"], (day,)).fetchone()
         requests, hits, p_tok, o_tok = row or (0, 0, 0, 0)
         return UsageSnapshot(
             day, requests, self.limit, hits, p_tok, o_tok, self.reset_at(), self.reset_display()

@@ -13,9 +13,6 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
-import chromadb
-from chromadb.config import Settings as ChromaSettings
-
 from app.config import Settings
 from app.ingestion.chunker import Chunk
 from app.ingestion.registry import DocumentRegistry
@@ -46,8 +43,12 @@ def collection_name(settings: Settings) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", raw)[:63].strip("-._")
 
 
-class VectorStore:
-    """Chunk embeddings in a persistent Chroma collection (cosine distance)."""
+class BaseVectorStore:
+    """What every vector store shares: lazy embedder, query-embedding cache, resync.
+
+    Subclasses store vectors (``_upsert``, ``_known_ids``) and answer ``search``,
+    ``similarities``, ``count`` and ``missing_chunk_ids``.
+    """
 
     def __init__(
         self,
@@ -56,15 +57,6 @@ class VectorStore:
         embedder_factory: Callable[[], Embedder] | None = None,
     ) -> None:
         self.settings = settings
-        settings.chroma_dir.mkdir(parents=True, exist_ok=True)
-        self._client = chromadb.PersistentClient(
-            path=str(settings.chroma_dir),
-            settings=ChromaSettings(anonymized_telemetry=False, allow_reset=False),
-        )
-        self._drop_legacy_collections()
-        self._collection = self._client.get_or_create_collection(
-            collection_name(settings), metadata={"hnsw:space": "cosine"}
-        )
         self._embedder = embedder
         self._factory = embedder_factory
         self._embedder_lock = threading.Lock()
@@ -74,20 +66,14 @@ class VectorStore:
         # Bumped on every upsert: retrieval results cached before new vectors are stale.
         self.version = 0
 
-    def _drop_legacy_collections(self) -> None:
-        existing = {getattr(c, "name", c) for c in self._client.list_collections()}
-        for name in LEGACY_COLLECTIONS:
-            if name in existing:
-                self._client.delete_collection(name)
-                log.info("legacy_collection_dropped", name=name)
-
+    # ------------------------------------------------------------------ shared
     @property
     def embedder(self) -> Embedder:
         """The embedding backend (created on first use, so the app starts without a key)."""
         with self._embedder_lock:
             if self._embedder is None:
                 if self._factory is None:
-                    raise RuntimeError("VectorStore has no embedder")
+                    raise RuntimeError("vector store has no embedder")
                 self._embedder = self._factory()
             return self._embedder
 
@@ -101,6 +87,81 @@ class VectorStore:
         if not chunks:
             return
         vectors = self.embedder.embed_documents([c.text for c in chunks])
+        self._upsert(chunks, vectors)
+        self.version += 1
+        log.info("vectors_upserted", count=len(chunks))
+
+    def sync_from_registry(self, registry: DocumentRegistry) -> int:
+        """Embed any chunks present in the registry but missing here. Returns how many.
+
+        Self-healing: covers a crash between indexing and registering, a wiped vector
+        store, or a new embedding model, without re-reading any PDF. The persistent
+        embedding cache makes this free for chunks embedded before.
+        """
+        if self.count() >= registry.count_chunks():
+            return 0
+        known = self._known_ids()
+        missing = [c for c in registry.iter_chunks() if c.chunk_id not in known]
+        if missing:
+            log.warning("vector_store_resync", missing=len(missing))
+            self.add_chunks(missing)
+        return len(missing)
+
+    # ------------------------------------------------------------------ per backend
+    def _upsert(self, chunks: Sequence[Chunk], vectors: list[list[float]]) -> None:
+        raise NotImplementedError
+
+    def _known_ids(self) -> set[str]:
+        raise NotImplementedError
+
+    def search(self, query: str, k: int) -> list[tuple[str, float]]:
+        """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""
+        raise NotImplementedError
+
+    def similarities(self, query: str, chunk_ids: Sequence[str]) -> dict[str, float]:
+        """Cosine similarity between ``query`` and each stored chunk."""
+        raise NotImplementedError
+
+    def count(self) -> int:
+        """Number of stored vectors."""
+        raise NotImplementedError
+
+    def missing_chunk_ids(self, chunk_ids: Sequence[str]) -> set[str]:
+        """The ids among ``chunk_ids`` that have no vector yet."""
+        raise NotImplementedError
+
+
+class VectorStore(BaseVectorStore):
+    """Chunk embeddings in a persistent Chroma collection (cosine distance). Local default."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        embedder: Embedder | None = None,
+        embedder_factory: Callable[[], Embedder] | None = None,
+    ) -> None:
+        super().__init__(settings, embedder, embedder_factory)
+        import chromadb  # imported here: cloud mode (pgvector) never loads Chroma
+        from chromadb.config import Settings as ChromaSettings
+
+        settings.chroma_dir.mkdir(parents=True, exist_ok=True)
+        self._client = chromadb.PersistentClient(
+            path=str(settings.chroma_dir),
+            settings=ChromaSettings(anonymized_telemetry=False, allow_reset=False),
+        )
+        self._drop_legacy_collections()
+        self._collection = self._client.get_or_create_collection(
+            collection_name(settings), metadata={"hnsw:space": "cosine"}
+        )
+
+    def _drop_legacy_collections(self) -> None:
+        existing = {getattr(c, "name", c) for c in self._client.list_collections()}
+        for name in LEGACY_COLLECTIONS:
+            if name in existing:
+                self._client.delete_collection(name)
+                log.info("legacy_collection_dropped", name=name)
+
+    def _upsert(self, chunks: Sequence[Chunk], vectors: list[list[float]]) -> None:
         for start in range(0, len(chunks), _UPSERT_BATCH):
             batch = chunks[start : start + _UPSERT_BATCH]
             self._collection.upsert(
@@ -109,8 +170,9 @@ class VectorStore:
                 documents=[c.text for c in batch],
                 metadatas=[c.metadata() for c in batch],
             )
-        self.version += 1
-        log.info("vectors_upserted", count=len(chunks))
+
+    def _known_ids(self) -> set[str]:
+        return set(self._collection.get(include=[])["ids"])
 
     def search(self, query: str, k: int) -> list[tuple[str, float]]:
         """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""
@@ -150,19 +212,3 @@ class VectorStore:
             return set()
         present = set(self._collection.get(ids=list(chunk_ids), include=[])["ids"])
         return set(chunk_ids) - present
-
-    def sync_from_registry(self, registry: DocumentRegistry) -> int:
-        """Embed any chunks present in SQLite but missing from Chroma. Returns how many.
-
-        Self-healing: covers a crash between indexing and registering, a deleted Chroma
-        directory, or a new embedding model, without re-reading any PDF. The persistent
-        embedding cache makes this free for chunks embedded before.
-        """
-        if self.count() >= registry.count_chunks():
-            return 0
-        known = set(self._collection.get(include=[])["ids"])
-        missing = [c for c in registry.iter_chunks() if c.chunk_id not in known]
-        if missing:
-            log.warning("vector_store_resync", missing=len(missing))
-            self.add_chunks(missing)
-        return len(missing)

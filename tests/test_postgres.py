@@ -1,0 +1,189 @@
+"""Cloud storage (Postgres + pgvector): the same stores and behaviour as local SQLite.
+
+Runs only when ``TEST_DATABASE_URL`` points at a Postgres with the pgvector extension
+available (CI starts a ``pgvector/pgvector`` service). Each test gets its own schema,
+dropped afterwards. Gemini is never called: embeddings come from a deterministic fake.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+
+from app.config import Settings
+from app.db import Database, close_pools
+from app.ingestion.registry import DocumentRegistry, DuplicateDocumentError
+from app.llm.base import LLMQuotaExhaustedError
+from app.llm.cache import AnswerCache
+from app.llm.embeddings import EmbeddingCache
+from app.llm.limiter import DailyRequestCounter
+from app.retrieval.pg_vector_store import PgVectorStore, table_name, vector_literal
+from tests.fakes import FakeEmbedder
+from tests.test_retrieval import add_doc
+
+BASE_URL = os.environ.get("TEST_DATABASE_URL", "")
+pytestmark = pytest.mark.skipif(not BASE_URL, reason="TEST_DATABASE_URL is not set")
+DIM = 128
+
+
+@pytest.fixture
+def pg_url() -> Iterator[str]:
+    """A URL whose connections use a fresh, private schema (then ``public`` for pgvector)."""
+    import psycopg
+
+    schema = f"t_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(BASE_URL, autocommit=True) as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
+        conn.execute(f"CREATE SCHEMA {schema}")
+    sep = "&" if "?" in BASE_URL else "?"
+    yield f"{BASE_URL}{sep}options={quote(f'-csearch_path={schema},public')}"
+    close_pools()
+    with psycopg.connect(BASE_URL, autocommit=True) as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.fixture
+def db(pg_url: str) -> Database:
+    return Database.postgres(pg_url)
+
+
+@pytest.fixture
+def pg_settings(tmp_path: Path, pg_url: str) -> Settings:
+    return Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        data_dir=tmp_path / "data",
+        database_url=pg_url,
+        gemini_embedding_dim=DIM,
+        keep_uploads=False,
+    )
+
+
+# --------------------------------------------------------------------------- stores
+def test_registry_roundtrip_generation_and_duplicates(db: Database) -> None:
+    registry = DocumentRegistry(db)
+    assert registry.generation() == 0
+    chunks = add_doc(registry, "a", ["first page text", "second page text"])
+    assert registry.generation() == 1 and registry.count_chunks() == 2
+    assert registry.get_document("a" * 64).filename == "a.pdf"  # type: ignore[union-attr]
+    got = registry.get_chunks([chunks[1].chunk_id, "missing"])
+    assert list(got) == [chunks[1].chunk_id] and got[chunks[1].chunk_id].page == 2
+    assert [c.chunk_id for c in registry.iter_chunks()] == ["a-0", "a-1"]
+    with pytest.raises(DuplicateDocumentError):
+        add_doc(registry, "a", ["again"])
+    assert DocumentRegistry(db).count_chunks() == 2  # schema creation is idempotent
+
+
+def test_daily_counters_are_atomic_and_independent(db: Database) -> None:
+    gen = DailyRequestCounter(db, limit=20)
+    emb = DailyRequestCounter(db, limit=5, table="embed_daily_usage")
+    errors: list[Exception] = []
+
+    def hammer() -> None:
+        for _ in range(10):
+            try:
+                gen.try_consume()
+            except LLMQuotaExhaustedError as exc:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=hammer) for _ in range(4)]  # 40 tries, limit 20
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert gen.snapshot().requests_used == 20 and len(errors) == 20
+    assert emb.try_consume(3) == 3 and emb.snapshot().requests_used == 3
+    with pytest.raises(LLMQuotaExhaustedError, match="Daily limit reached"):
+        emb.try_consume(3)  # 3 + 3 > 5: nothing is counted
+    emb.record_cache_hit()
+    emb.record_tokens(10, 4)
+    emb.mark_exhausted()
+    snap = emb.snapshot()
+    assert (snap.requests_used, snap.cache_hits, snap.prompt_tokens) == (5, 1, 10)
+
+
+def test_answer_and_embedding_caches(db: Database) -> None:
+    answers = AnswerCache(db, ttl_seconds=60)
+    answers.set("k", "first", {"status": "answered"})
+    answers.set("k", "second", {"status": "answered"})  # upsert
+    hit = answers.get("k")
+    assert hit is not None and hit.answer == "second" and hit.payload["status"] == "answered"
+
+    vectors = EmbeddingCache(db)
+    vectors.set_many({"x": [0.25, -0.5, 1.0]})
+    vectors.set_many({"x": [0.25, -0.5, 1.0]})  # idempotent
+    assert vectors.get_many(["x", "y"]) == {"x": [0.25, -0.5, 1.0]}
+    assert vectors.count() == 1
+
+
+def test_pgvector_store_search_similarities_and_resync(db: Database, pg_settings: Settings) -> None:
+    registry = DocumentRegistry(db)
+    chunks = add_doc(
+        registry,
+        "b",
+        [
+            "Paging divides memory into fixed-size frames and pages.",
+            "A semaphore supports atomic wait and signal operations.",
+            "Photosynthesis happens in chloroplasts of plant cells.",
+        ],
+    )
+    embedder = FakeEmbedder(dim=DIM)
+    store = PgVectorStore(pg_settings, db, embedder=embedder)
+    assert store.count() == 0 and store.search("anything", 5) == []
+    assert store.missing_chunk_ids([c.chunk_id for c in chunks]) == {c.chunk_id for c in chunks}
+
+    assert store.sync_from_registry(registry) == 3  # self-heals from the registry
+    assert store.sync_from_registry(registry) == 0 and store.count() == 3
+    assert store.version == 1
+
+    hits = store.search("How does paging use frames?", 2)
+    assert hits[0][0] == "b-0" and len(hits) == 2 and hits[0][1] > hits[1][1]
+    sims = store.similarities("semaphore wait signal", ["b-1", "b-2", "nope"])
+    assert set(sims) == {"b-1", "b-2"} and sims["b-1"] > sims["b-2"]
+    assert store.missing_chunk_ids(["b-0", "new"]) == {"new"}
+
+    store.search("How does paging use frames?", 2)
+    assert embedder.query_calls == 2  # repeated query embedding came from the cache
+
+
+def test_pgvector_table_and_literal() -> None:
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert table_name(settings) == "chunk_vectors_gemini_embedding_001_768"
+    assert vector_literal([1, 0.5, -0.25]) == "[1,0.5,-0.25]"
+
+
+# --------------------------------------------------------------------------- end to end
+def test_container_uses_postgres_end_to_end(pg_settings: Settings) -> None:
+    from app.container import Container
+    from tests.pdf_utils import make_pdf
+
+    container = Container(pg_settings)
+    assert container.database is not None and container.database.is_postgres
+    assert isinstance(container.vector_store, PgVectorStore)
+    container.__dict__["embedder"] = FakeEmbedder(dim=DIM)
+    pages = [
+        "A semaphore is an integer accessed only through atomic wait and signal operations.",
+        "Paging divides memory into fixed-size frames. The TLB caches page table entries.",
+        "Photosynthesis converts light energy into chemical energy in chloroplasts.",
+    ]
+    pdf = make_pdf(pages)
+    result = container.pipeline.ingest_bytes(pdf, "notes.pdf")
+    assert result.status == "ingested"
+    assert not (pg_settings.upload_dir).exists() or not any(pg_settings.upload_dir.iterdir())
+
+    found = container.retriever.search("Which cache stores page table entries?")
+    assert found.chunks[0].chunk.page == 2 and found.top_score is not None
+
+    # A "restarted" host (new container, empty disk) still has everything.
+    fresh = Container(pg_settings)
+    fresh.__dict__["embedder"] = FakeEmbedder(dim=DIM)
+    assert [d.filename for d in fresh.registry.list_documents()] == ["notes.pdf"]
+    assert fresh.vector_store.count() == 3
+    assert fresh.pipeline.ingest_bytes(pdf, "notes.pdf").status == "skipped"
+    payload = fresh.usage_payload()
+    assert payload["embed_requests_used"] == 0 and payload["requests_used"] == 0

@@ -24,11 +24,12 @@ citations (file + page). Python 3.11.
 | Config     | `app/config.py`     | pydantic-settings, reads `.env`. The only place settings are read. |
 | Logging    | `app/logging_config.py` | structlog, JSON or console; secrets are redacted by a processor. |
 | Ingestion  | `app/ingestion/`    | pypdf loader, ~500-token chunker (50 overlap), content-hash skip. |
-| Retrieval  | `app/retrieval/`    | ChromaDB (persistent, Gemini vectors) + BM25 → RRF fusion → similarity gate. |
+| Storage    | `app/db.py`         | One SQL layer: SQLite files locally, pooled Postgres when `DATABASE_URL` is set (Neon). Write SQL both accept. |
+| Retrieval  | `app/retrieval/`    | Vectors (Chroma locally, pgvector in the cloud; Gemini embeddings) + BM25 → RRF fusion → similarity gate. |
 | LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |
 | RAG        | `app/rag/`          | prompt building + retrieve → gate → generate. |
 | API        | `app/api/`          | FastAPI, X-API-Key auth, slowapi rate limits. |
-| UI         | `ui/streamlit_app.py` | Talks to the API only. |
+| UI         | `ui/streamlit_app.py` | Talks to the API, or runs the pipeline in-process (`APP_MODE=embedded`, `ui/local_backend.py`, for Streamlit Community Cloud). |
 
 ## Rules of the road
 
@@ -50,7 +51,7 @@ citations (file + page). Python 3.11.
 ```bash
 make install     # create .venv (Python 3.11) and install locked deps
 make lint        # ruff check + ruff format --check
-make test        # pytest
+make test        # pytest (Postgres tests also run when TEST_DATABASE_URL is set; CI sets it)
 make audit       # pip-audit + bandit
 make api         # uvicorn app.api.main:create_app --factory --port 8000
 make ui          # streamlit run ui/streamlit_app.py

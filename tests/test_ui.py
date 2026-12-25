@@ -98,6 +98,9 @@ def _app(monkeypatch: pytest.MonkeyPatch, **env: str):  # type: ignore[no-untype
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
+    import streamlit as st
+
+    st.cache_resource.clear()  # the backend is cached per process; tests switch modes
     return AppTest.from_file(str(ROOT / "ui" / "streamlit_app.py"), default_timeout=30)
 
 
@@ -129,3 +132,26 @@ def test_streamlit_upload_limit_matches_api_limit() -> None:
     config = tomllib.loads((ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
     assert config["server"]["maxUploadSize"] == Settings(_env_file=None).max_upload_mb
     assert config["client"]["showErrorDetails"] == "none"  # no tracebacks in the browser
+
+
+def test_embedded_mode_runs_without_an_api(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Streamlit Community Cloud: one process, no FastAPI server to reach."""
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    assert not at.exception
+    assert not any("not reachable" in e.value for e in at.error)
+    assert at.chat_input  # the page is usable
+
+
+def test_hosted_secrets_reach_the_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Root-level Streamlit secrets are copied into the environment before settings load."""
+    import os
+
+    monkeypatch.delenv("UI_PASSWORD", raising=False)
+    at = _app(monkeypatch)
+    at.secrets["UI_PASSWORD"] = "from the secrets box"
+    try:
+        at.run()
+        assert not at.exception
+        assert at.text_input[0].label == "Password"  # the gate is on: the secret was read
+    finally:
+        os.environ.pop("UI_PASSWORD", None)

@@ -27,6 +27,38 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-024: Settings validation errors could echo secrets (API keys, DATABASE_URL password)
+- Date: 2026-12-25
+- Stage: security
+- Symptom: a new test for an invalid `DATABASE_URL` found the full URL, password
+  included, in the `ValidationError` text. That text is what a crashing app prints to
+  its logs at startup (the Streamlit Cloud log is visible to the app owner).
+- Error: `Value error, DATABASE_URL must start with postgresql:// [type=value_error,
+  input_value={... 'database_url': 'mysql://u:<password>@h/db'}, ...]`
+- Root cause: pydantic adds `input_value` to every error. For a model-level validator
+  that is the whole input dict, which holds every secret from `.env`. Whether a given key
+  appeared depended only on where pydantic cut its long repr. The bug was there from
+  stage 0: any invalid setting could have printed the Gemini key.
+- Fix: `hide_input_in_errors=True` in the settings `model_config` (`app/config.py`); the
+  DATABASE_URL validator's own message names the setting, never its value.
+- Regression test: tests/test_config.py::test_config_errors_never_echo_secrets,
+  tests/test_config.py::test_database_url_must_be_postgres_and_is_never_echoed
+- Lesson: test the failure path of secret handling too, not just repr/logging. Error
+  messages are output.
+
+## BUG-023: Postgres end-to-end test expected a skip for a PDF that was not identical
+- Date: 2026-12-25
+- Stage: tests
+- Symptom: `test_container_uses_postgres_end_to_end` saw `ingested` where it expected
+  `skipped` for the "same" file uploaded after a simulated restart.
+- Error: `AssertionError: assert 'ingested' == 'skipped'` (two different doc ids in the log)
+- Root cause: `tests/pdf_utils.make_pdf` writes a creation timestamp, so two calls with
+  the same pages give different bytes and different sha256 ids. The content-hash skip
+  worked correctly.
+- Fix: the test builds the PDF once and uploads those bytes twice.
+- Regression test: tests/test_postgres.py::test_container_uses_postgres_end_to_end
+- Lesson: "same file" in a test means the same bytes; reuse them.
+
 ## BUG-022: LocalBackend test expected a stream event type that does not exist
 - Date: 2026-12-25
 - Stage: tests

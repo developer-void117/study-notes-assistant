@@ -89,3 +89,48 @@ def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     assert fake_google_key not in line
     assert fake_aq_key not in line
     logging.getLogger().handlers.clear()
+
+
+def test_database_url_passwords_are_redacted(capsys: pytest.CaptureFixture[str]) -> None:
+    """DATABASE_URL carries a password: masked in our logs AND in third-party warnings."""
+    from app.logging_config import redact_text
+
+    url = "postgresql://neondb_owner:npg_S3cretPass@ep-x-pooler.neon.tech/neondb?sslmode=require"
+    clean = redact_text(f"connecting to {url}")
+    assert "npg_S3cretPass" not in clean and "ep-x-pooler.neon.tech" in clean
+    assert "S3cret" not in redact_text("host=db user=u password=S3cret dbname=x")
+
+    structlog.reset_defaults()
+    configure_logging("INFO")
+    get_logger("test").info("db", target=url)
+    logging.getLogger("psycopg.pool").warning("error connecting to %s", url)
+    out = capsys.readouterr().out
+    assert "npg_S3cretPass" not in out and "error connecting" in out
+    logging.getLogger().handlers.clear()
+
+
+def test_database_url_must_be_postgres_and_is_never_echoed() -> None:
+    with pytest.raises(ValidationError) as err:
+        Settings(_env_file=None, database_url="mysql://u:TopSecret@h/db")  # type: ignore[call-arg]
+    assert "postgresql://" in str(err.value) and "TopSecret" not in str(err.value)
+    empty = Settings(_env_file=None, database_url="")  # type: ignore[call-arg]
+    assert empty.database_url is None
+    ok = Settings(_env_file=None, database_url="postgres://u:p@h/db")  # type: ignore[call-arg]
+    assert "p@h" not in repr(ok)
+
+
+def test_config_errors_never_echo_secrets() -> None:
+    """Regression test for BUG-024: pydantic's error text used to include all inputs."""
+    key = "AQ." + "k" * 45
+    with pytest.raises(ValidationError) as err:
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            gemini_api_key=key,
+            app_api_key="app-secret-value",
+            database_url="postgresql://u:pw-secret@h/db",
+            chunk_size_tokens=200,
+            chunk_overlap_tokens=300,
+        )
+    text = str(err.value)
+    assert "CHUNK_OVERLAP_TOKENS" in text
+    assert key not in text and "app-secret-value" not in text and "pw-secret" not in text

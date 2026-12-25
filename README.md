@@ -10,6 +10,11 @@ citations (file + page) for every claim.
 - **Gemini free tier, protected:** separate RPM/TPM limiters and persistent daily counters for
   answers and embeddings (reset with Google's quota), answer and embedding caches, and 429
   handling that respects the server's retry delay.
+- **Fast uploads:** a PDF is keyword-searchable in under a second; meaning-based search is
+  built in the background with a live progress bar (a 150-page PDF takes ~2.5 minutes, close
+  to the free tier's ceiling).
+- **Runs free in the cloud, no credit card:** Streamlit Community Cloud hosts the app and Neon
+  Postgres (with pgvector) keeps the notes, vectors, counters and caches.
 - **Built for the internet:** API-key auth, per-IP rate limits, strict upload validation,
   prompt-injection defences, a hardened container and a CI/CD pipeline.
 
@@ -39,8 +44,8 @@ flowchart LR
     subgraph ingest [Ingestion]
         direction TB
         v[validate PDF<br/>magic bytes, size,<br/>pages, encryption] --> h{content hash<br/>seen?}
-        h -- new --> c[pypdf extract<br/>~500-token chunks,<br/>50 overlap]
-        c --> e[Gemini embeddings<br/>batched, cached,<br/>own quota guard]
+        h -- new --> c[pypdf extract<br/>~1000-token chunks,<br/>100 overlap]
+        c --> e[Gemini embeddings<br/>background worker,<br/>batched, cached,<br/>own quota guard]
     end
 
     subgraph ask [Ask]
@@ -51,15 +56,15 @@ flowchart LR
         rr --> g{similarity >=<br/>threshold?}
         g -- no --> nf[Not found in<br/>your notes]
         g -- yes --> ac{answer<br/>cache hit?}
-        ac -- no --> q[Quota guard<br/>RPM/TPM bucket +<br/>daily counter]
+        ac -- no --> q[Quota guard<br/>RPM/TPM sliding window +<br/>daily counter]
         q --> llm[Gemini<br/>Flash-Lite]
     end
 
     api -->|POST /ingest| v
     api -->|POST /ask| r1
     api -->|POST /ask| r2
-    e --> chroma[(ChromaDB<br/>vectors)]
-    c --> sqlite[(SQLite<br/>registry, counter,<br/>answer cache)]
+    e --> chroma[(Vectors<br/>Chroma locally,<br/>pgvector in the cloud)]
+    c --> sqlite[(SQLite locally /<br/>Postgres in the cloud:<br/>registry, counters, caches)]
     chroma -.-> r2
     sqlite -.-> r1
 ```
@@ -72,7 +77,8 @@ flowchart LR
 | LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
 | RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
 | API | [app/api/](app/api/) | `/health`, `/ingest`, `/ask`, `/usage`, `/documents`. |
-| UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Upload, chat with streamed answers, sources, usage sidebar. Talks only to the API. |
+| Storage | [app/db.py](app/db.py), [app/retrieval/pg_vector_store.py](app/retrieval/pg_vector_store.py) | One SQL layer for SQLite (local) and Postgres + pgvector (cloud, `DATABASE_URL`). |
+| UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Upload with live indexing progress, streamed answers, sources, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
 | Eval | [eval/](eval/) | 20 labelled questions + 3 out-of-scope ones; hit-rate@5, MRR, gate sweep. |
 
 ## Quick start (local)
@@ -102,7 +108,7 @@ uv pip sync --python .venv\Scripts\python.exe requirements.txt requirements-dev.
 | `GEMINI_API_KEY` | Your key from AI Studio. |
 | `GEMINI_MODEL` | A Flash or Flash-Lite model **your free tier allows**. Open AI Studio → *Rate limit* and copy a model name listed there (the default `gemini-3.5-flash-lite` was verified on a free-tier key in Dec 2026; `python scripts/check_gemini.py --list-models` shows what your key can call). |
 | `GEMINI_RPM` / `GEMINI_TPM` / `GEMINI_RPD` | ~80% of the numbers on that Rate limit page (the defaults 8 / 200000 / 200 assume 10 / 250k / 250). |
-| `GEMINI_EMBED_RPM` / `_TPM` / `_RPD` | Same for `gemini-embedding-001` (defaults 80 / 24000 / 800 assume 100 / 30k / 1000). |
+| `GEMINI_EMBED_RPM` / `_TPM` / `_RPD` | Same for `gemini-embedding-001`, counted **per text** (defaults 95 / 28500 / 900 sit just under the 100 / 30k / 1000 that Google's own 429 errors reported; the exact sliding window makes the small margin safe). |
 | `APP_API_KEY` | `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `UI_PASSWORD` | Optional locally; **required** before going online. |
 
@@ -162,11 +168,56 @@ Set `ENABLE_API_DOCS=true` to get interactive docs at `/docs` (off by default).
 
 ## Going live
 
-The app is light (about 250 MB of RAM for API + UI, measured) but it needs a **persistent
-disk** (vectors, SQLite, uploaded PDFs) and **long-running processes** (Streamlit keeps a
-WebSocket open). Serverless hosts such as Vercel or Netlify offer neither, so they don't fit.
+The app needs **persistent storage** (documents, vectors, quota counters, caches) and a
+**long-running process** (Streamlit keeps a WebSocket open; indexing runs in the
+background). Serverless hosts such as Vercel or Netlify offer neither, so they don't fit.
 
-### Option A: your own PC + Cloudflare Tunnel (free, no credit card)
+### Option A (recommended): Streamlit Community Cloud + Neon (free, no credit card)
+
+A public `https://<name>.streamlit.app` link, with no server to run. Streamlit Community
+Cloud runs the UI **and** the pipeline in one process (`APP_MODE=embedded`). Its disk is
+wiped on every restart, so everything lasting goes to a free **Neon** Postgres database with
+pgvector. Both sign up with your GitHub account.
+
+1. **Database (Neon).** Sign up at [neon.com](https://neon.com) with GitHub and create a
+   project (Postgres 17, a US region, since Community Cloud apps run in the US). On the
+   project dashboard click **Connect** and copy the connection string; it looks like
+   `postgresql://neondb_owner:<password>@ep-....neon.tech/neondb?sslmode=require`. The
+   app creates its tables and enables pgvector on first start.
+2. **App (Streamlit Community Cloud).** Sign in at
+   [share.streamlit.io](https://share.streamlit.io) with GitHub → **Create app** → *Deploy a
+   public app from GitHub*:
+   - Repository `developer-void117/study-notes-assistant`, branch `main`,
+     main file `ui/streamlit_app.py`.
+   - Pick a URL, e.g. `study-notes-assistant`.
+   - **Advanced settings** → Python **3.11**, and paste into **Secrets**:
+
+     ```toml
+     GEMINI_API_KEY = "your-gemini-key"
+     GEMINI_MODEL = "gemini-3.5-flash-lite"
+     DATABASE_URL = "postgresql://neondb_owner:...@ep-....neon.tech/neondb?sslmode=require"
+     APP_MODE = "embedded"
+     UI_PASSWORD = "a-strong-password-you-share-with-your-users"
+     TRUST_PROXY_HEADERS = "true"
+     KEEP_UPLOADS = "false"
+     ```
+3. **Deploy.** The first build takes a few minutes. After that every push to `main`
+   redeploys automatically, and CI runs the same tests (including against a real
+   pgvector Postgres) on each push.
+
+Good to know:
+
+- **Sleep.** Community Cloud puts an app to sleep after 12 hours without visitors; the next
+  visitor wakes it in about 30 seconds. Nothing is lost: documents, vectors, counters and
+  caches are in Neon, and indexing that was interrupted resumes by itself.
+- **Neon free plan** (checked Dec 2026): 1 GB of storage per project, 100 compute-hours a
+  month, and compute that sleeps after 5 minutes idle (the app holds no idle connection, so
+  it can). 1 GB is roughly tens of thousands of pages of notes. Neon doesn't bill the free
+  plan; at the storage limit, new uploads fail with a clear error.
+- **Secrets** live only in the Streamlit **Secrets** box (never in the repo). Validation
+  errors and logs never echo them (BUG-024).
+
+### Option B: your own PC + Cloudflare Tunnel (free, no credit card)
 
 The app runs on your computer; Cloudflare's free `cloudflared` gives it a public HTTPS link
 (no account, no router or firewall changes, your home IP stays hidden). It's online only while
@@ -183,7 +234,7 @@ cloudflared tunnel --url http://localhost:8501   # terminal 3: prints https://<r
 The quick-tunnel URL changes on every restart; a fixed name needs a (cheap) domain on Cloudflare
 and a named tunnel. Keep the API on localhost: only the UI port goes through the tunnel.
 
-### Option B: Oracle Cloud Always Free VM (always on, needs a card for sign-up)
+### Option C: Oracle Cloud Always Free VM (always on, needs a card for sign-up)
 
 An Ampere A1 VM (the free allowance is 2 OCPU / 12 GB RAM in total since mid-2026; check
 Oracle's Always Free page) is far more than enough. The CI pipeline builds the image for both
@@ -222,11 +273,31 @@ Oracle's Always Free page) is far more than enough. The CI pipeline builds the i
 
 ## Design decisions
 
-**Chunking: ~500 tokens, 50 overlap, per page.** Big enough to hold a full definition or a
-worked example, small enough that the top 5 chunks (~2.5k tokens) keep prompts cheap. Chunks
-never cross pages, so every citation points to one page. Splits fall on sentence boundaries;
-tokens are estimated locally (~4 characters per token), so chunking costs nothing.
-`gemini-embedding-001` reads up to 2,048 tokens, so it sees every chunk whole.
+**Chunking: ~1000 tokens, 100 overlap, per page.** Chunks never cross pages, so every
+citation points to one page, and a typical lecture page (300-700 tokens) becomes exactly one
+chunk. That matters for speed: Google counts **each text** in an embedding batch as one
+request (BUG-020), so the free tier's 100 texts per minute is the real limit on upload speed,
+and one chunk per page is the fewest texts possible. It doubled throughput over 500-token
+chunks (37 → 58 chunks/min) with no loss on the eval. Splits fall on sentence boundaries;
+tokens are estimated locally, so chunking costs nothing. `gemini-embedding-001` reads up to
+2,048 tokens, so it sees every chunk whole.
+
+**Fast uploads: keyword search at once, vectors in the background.** An upload is validated,
+chunked and registered in well under a second, and keyword (BM25) search covers it right
+away. A single background worker then embeds it in slices of 10 chunks, and the UI shows a
+progress bar (`GET /indexing` in API mode). While a chunk has no vector yet, retrieval
+still returns it and the similarity gate lets it through instead of refusing. The worker
+pauses (and says so) when the daily embedding quota is used up, keeping
+`GEMINI_EMBED_RESERVE` requests for questions, and resumes after the reset or a restart.
+Measured on the free tier: a 60-page PDF is fully indexed in about 1 minute, a 150-page PDF
+in about 2.5 minutes (the floor at 100 texts/min is about 2.3).
+
+**Local or cloud storage, same code.** Every store (registry, counters, caches) writes SQL
+once in the subset SQLite and Postgres share (`ON CONFLICT` upserts, `UPDATE ... RETURNING`,
+`?` placeholders translated for psycopg). With `DATABASE_URL` set, the stores use one pooled
+Postgres connection and vectors go to pgvector (HNSW, cosine) instead of Chroma. The daily
+counter's single conditional `UPDATE` is atomic in both, so concurrent requests can never
+exceed the limit (tested with 4 threads against real Postgres).
 
 **Gemini for everything (embeddings + answers).** No PyTorch or local models: the install
 shrank by ~1.5 GB, the container from ~3 GB of RAM to ~250 MB, and start-up is instant. The
@@ -265,8 +336,8 @@ clock skew and `check_gemini.py`.
 
 | Layer | Behaviour |
 |---|---|
-| Token bucket | App-wide RPM and TPM buckets, one pair for answers and one for embeddings (estimated tokens, corrected with the real usage afterwards). Questions wait at most `GEMINI_MAX_WAIT_SECONDS`; ingestion waits up to `GEMINI_EMBED_MAX_WAIT_SECONDS` per batch. |
-| Daily counter | SQLite, survives restarts, resets at **midnight America/Los_Angeles** (Google's reset). At `GEMINI_RPD`, `/ask` returns *"Daily limit reached, resets at 1:30 PM IST (Dec 26)"* without calling Gemini; the embedding counter (`GEMINI_EMBED_RPD`, separate file) says *"Daily limit reached (embeddings), …"*. Every attempt, retries included, is counted. |
+| Sliding window | App-wide RPM and TPM limits over an exact 60-second window (a token bucket allowed 2× bursts that Google rejected, BUG-020), one pair for answers and one for embeddings. Embeddings are charged **per text**, as Google counts them. Estimated tokens are corrected with the real usage afterwards. Questions wait at most `GEMINI_MAX_WAIT_SECONDS`; indexing waits up to `GEMINI_EMBED_MAX_WAIT_SECONDS` per batch. |
+| Daily counter | SQLite or Postgres, survives restarts, resets at **midnight America/Los_Angeles** (Google's reset). At `GEMINI_RPD`, `/ask` returns *"Daily limit reached, resets at 1:30 PM IST (Dec 26)"* without calling Gemini; the embedding counter (`GEMINI_EMBED_RPD`, separate table) says *"Daily limit reached (embeddings), …"*. Every attempt, retries included, is counted. |
 | 429 handling | Reads `RetryInfo` from the error; up to 3 retries with exponential backoff + jitter (capped at 60 s). A per-day quota error marks the day as exhausted. Streams are retried only before the first token. |
 | Answer cache | Key = normalised question + retrieved chunk ids + model + prompt version, TTL 24 h. New notes change the chunk ids, so stale answers aren't served. |
 | Small prompts | Top 5 chunks, `GEMINI_MAX_OUTPUT_TOKENS=800`, no thinking budget sent to Gemini 3.x (BUG-017), token usage logged per request. |
@@ -277,12 +348,12 @@ clock skew and `check_gemini.py`.
 | Cache | Where | Invalidated by |
 |---|---|---|
 | Content hash | ingestion registry | file bytes change |
-| Embeddings (chunks and questions) | SQLite, persistent | never (keyed by model, dimension, task, text) |
+| Embeddings (chunks and questions) | SQLite or Postgres, persistent | never (keyed by model, dimension, task, text) |
 | Query embeddings | in-memory TTL/LRU in front of SQLite | TTL |
-| Retrieval results | in-memory, keyed by query + index generation | any ingest (generation bump) |
+| Retrieval results | in-memory, keyed by query + index generation + vector version | any ingest, new vectors |
 | BM25 index | in-memory snapshot | generation bump (atomic swap, BUG-007) |
-| Answers | SQLite | TTL, or different chunk ids/model/prompt |
-| Gemini clients, Chroma, guards | one per process (`Container`) | restart |
+| Answers | SQLite or Postgres | TTL, or different chunk ids/model/prompt |
+| Gemini clients, Chroma / DB pool, guards | one per process (`Container`) | restart |
 | UI | `st.cache_resource` client, short `st.cache_data` for usage/documents | TTL, cleared after upload |
 | Docker / CI | layer cache, uv cache, GHA build cache | lockfile changes |
 
@@ -360,12 +431,16 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
   as pypdf extracts them (sometimes jumbled).
 - **One shared library:** all users see the same documents and share one Gemini quota.
   There are no per-user accounts or document deletion in the UI.
-- **Single process:** the slowapi limits and in-memory caches live in one API process. Running
-  several replicas would need Redis for limits and a shared vector store.
+- **Single process:** rate limits and in-memory caches live in one process. Running several
+  replicas would need Redis for the limits (storage can already be shared through Postgres).
+- **Streamlit Community Cloud:** the app sleeps after 12 hours without visitors (about 30 s to
+  wake up). Visitor IPs come from the proxy's `X-Forwarded-For` header, which a client can
+  forge, so per-visitor limits can be dodged. The daily Gemini caps still hold, and
+  `UI_PASSWORD` keeps strangers out.
 - **Encrypted PDFs are always rejected**, even ones with only permission restrictions.
-- **Uploads are rate-bound:** big PDFs take minutes at the free embedding TPM, and an upload
-  that hits the daily embedding limit is rejected whole (nothing half-indexed; retry after
-  the reset).
+- **Uploads are rate-bound:** meaning-based search for a 150-page PDF takes ~2.5 minutes at
+  the free tier's 100 texts/minute (keyword search works at once). If the daily embedding
+  quota runs out, indexing pauses and resumes after the reset.
 - **No reranker:** relevance comes from RRF order plus a cosine-similarity gate with a thin
   measured margin (0.553 vs 0.581); re-tune it on your own notes.
 - **Online only:** both search and answers need the Gemini API; without a key or quota the
@@ -380,7 +455,7 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Challenges faced
 
-Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (19 entries), where every bug is recorded with
+Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (24 entries), where every bug is recorded with
 its root cause, fix, regression test and lesson.
 
 - **A threshold that looked fine but wasn't (BUG-013).** The first "Not found" threshold
@@ -410,17 +485,29 @@ its root cause, fix, regression test and lesson.
   400; the key used Google's newer `AQ.` format, which neither gitleaks' default rules nor our
   log redaction recognised; and a guessed similarity threshold (0.6) would have refused a real
   question. Each is fixed with a regression test, and the threshold now comes from a sweep.
+- **Making it fast meant learning how Google counts (BUG-020).** A 150-page upload hit a 429
+  even though the app thought it had used a third of the minute's quota: Google counts each
+  text in a batch as a request, and the token bucket let through bursts twice the limit. The
+  limiter is now an exact sliding window, it charges per text, and the defaults come from the
+  limits in Google's own 429 errors.
+- **Secrets in error messages (BUG-024).** A test for a bad `DATABASE_URL` showed pydantic
+  printing every input, password included, in the validation error, and that had been true
+  for the Gemini key since stage 0. Settings now hide inputs in errors, and logs also scrub
+  connection-string passwords, including in third-party warnings.
+- **Tests that could have called Gemini for real (BUG-021).** Moving indexing to a
+  background thread created a code path the test doubles didn't cover. Every test now runs
+  with a guard that makes creating a real Gemini client fail.
 - **Windows quirks (BUG-012).** Chroma keeps files open, so deleting a temp directory failed
   on Windows only.
 
 ## Project layout
 
 ```
-app/            config, logging, caches, ingestion/, retrieval/, llm/, rag/, api/
-ui/             Streamlit app + API client
-scripts/        check_gemini.py, make_sample_pdf.py, download_models.py, audit_deps.sh
+app/            config, logging, db (SQLite/Postgres), ingestion/, retrieval/, llm/, rag/, api/
+ui/             Streamlit app, API client, in-process backend (embedded mode)
+scripts/        check_gemini.py, make_sample_pdf.py, audit_deps.sh
 eval/           corpus/, questions.jsonl, negatives.jsonl, run_eval.py, RESULTS.md
-tests/          pytest suite (Gemini mocked)
+tests/          pytest suite (Gemini mocked; Postgres tests run with TEST_DATABASE_URL)
 deploy/         Caddyfile
 docs/BUGLOG.md  every bug, newest first
 ```

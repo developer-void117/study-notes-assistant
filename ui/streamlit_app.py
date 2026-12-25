@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import os
 import sys
 import time
 from collections.abc import Iterator
@@ -32,6 +33,28 @@ from ui.api_client import ApiClient, ApiError  # noqa: E402
 if TYPE_CHECKING:  # pragma: no cover
     from ui.local_backend import LocalBackend
 
+
+def load_hosted_secrets() -> int:
+    """Streamlit Community Cloud: copy root-level secrets into the environment.
+
+    The host stores secrets in ``st.secrets`` (a TOML box in the app settings), not in
+    ``.env``. Settings read the environment, so the values are copied there before the
+    settings load. Real environment variables win. Returns how many were copied.
+    """
+    try:
+        items = st.secrets.to_dict()
+    except Exception:  # no secrets.toml: local runs use .env
+        return 0
+    copied = 0
+    for key, value in items.items():
+        if isinstance(value, str | int | float | bool) and key.upper() not in os.environ:
+            os.environ[key.upper()] = str(value)
+            copied += 1
+    return copied
+
+
+if load_hosted_secrets():
+    get_settings.cache_clear()
 settings = get_settings()
 
 st.set_page_config(

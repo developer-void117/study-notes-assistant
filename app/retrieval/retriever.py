@@ -14,7 +14,7 @@ from app.config import Settings
 from app.logging_config import get_logger
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.models import RankedChunk
-from app.retrieval.vector_store import VectorStore
+from app.retrieval.vector_store import BaseVectorStore
 from app.ttl_cache import TTLCache, normalize_query
 
 log = get_logger(__name__)
@@ -51,7 +51,7 @@ class Retriever:
         self,
         settings: Settings,
         hybrid: HybridRetriever,
-        vector_store: VectorStore,
+        vector_store: BaseVectorStore,
         cache: TTLCache[RetrievalResult] | None = None,
     ) -> None:
         self.settings = settings

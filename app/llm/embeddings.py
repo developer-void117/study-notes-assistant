@@ -17,15 +17,14 @@ from __future__ import annotations
 import hashlib
 import math
 import random
-import sqlite3
 import time
 from array import array
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
 from app.config import Settings
+from app.db import Database
 from app.llm.base import LLMError, LLMModelError
 from app.llm.gemini import GeminiBase
 from app.llm.limiter import QuotaGuard
@@ -55,34 +54,22 @@ def normalize(vector: Sequence[float]) -> list[float]:
 
 
 # --------------------------------------------------------------------------- cache
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS embedding_cache (
+_SCHEMA = """CREATE TABLE IF NOT EXISTS embedding_cache (
     key         TEXT PRIMARY KEY,   -- sha256(model, dim, task, text)
-    vector      BLOB NOT NULL,      -- float32 array
-    created_at  REAL NOT NULL
-);
-"""
+    vector      {blob} NOT NULL,    -- float32 array
+    created_at  {real} NOT NULL
+)"""
 
 
 class EmbeddingCache:
-    """Persistent embedding cache (SQLite). Vectors are stored as float32 blobs."""
+    """Persistent embedding cache (SQLite or Postgres). Vectors are float32 blobs."""
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
+    def __init__(self, db: Database | Path) -> None:
+        self.db = db if isinstance(db, Database) else Database.sqlite(db)
+        self.db.run_script([_SCHEMA.format(**self.db.types())])
+        self._connect = self.db.connect
         self.hits = 0
         self.misses = 0
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
 
     @staticmethod
     def make_key(model: str, dim: int, task: str, text: str) -> str:
@@ -95,15 +82,14 @@ class EmbeddingCache:
         found: dict[str, list[float]] = {}
         unique = list(dict.fromkeys(keys))
         with self._connect() as conn:
-            for start in range(0, len(unique), 500):  # stay under SQLite's variable limit
+            for start in range(0, len(unique), 500):  # bounded query size
                 part = unique[start : start + 500]
                 rows = conn.execute(
-                    "SELECT key, vector FROM embedding_cache "
-                    "WHERE key IN (SELECT value FROM json_each(?))",
-                    (_json_list(part),),
+                    self.db.in_list("SELECT key, vector FROM embedding_cache WHERE {in}", "key"),
+                    (self.db.list_param(part),),
                 ).fetchall()
                 for key, blob in rows:
-                    found[key] = array("f", blob).tolist()
+                    found[key] = array("f", bytes(blob)).tolist()
         self.hits += len(found)
         self.misses += len(unique) - len(found)
         return found
@@ -113,7 +99,9 @@ class EmbeddingCache:
         now = time.time()
         with self._connect() as conn:
             conn.executemany(
-                "INSERT OR REPLACE INTO embedding_cache (key, vector, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO embedding_cache (key, vector, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET vector = excluded.vector, "
+                "created_at = excluded.created_at",
                 [(k, array("f", v).tobytes(), now) for k, v in items.items()],
             )
 
@@ -121,12 +109,6 @@ class EmbeddingCache:
         """Number of cached vectors."""
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0])
-
-
-def _json_list(values: Sequence[str]) -> str:
-    import json
-
-    return json.dumps(list(values))
 
 
 # --------------------------------------------------------------------------- embedder

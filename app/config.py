@@ -26,6 +26,9 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # Validation errors must never echo inputs: they include the Gemini key, the app
+        # key and the DATABASE_URL password (BUG-024).
+        hide_input_in_errors=True,
     )
 
     # --- Gemini (free tier: defaults are ~80% of the free limits) ---
@@ -149,6 +152,18 @@ class Settings(BaseSettings):
             "runs the RAG pipeline in-process (Streamlit Community Cloud, one process)."
         ),
     )
+    database_url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Cloud storage: a Postgres URL with pgvector (e.g. Neon's free tier). When set, "
+            "documents, vectors, counters and caches live there instead of local SQLite / "
+            "Chroma, so an ephemeral host (Streamlit Community Cloud) loses nothing."
+        ),
+    )
+    keep_uploads: bool = Field(
+        default=True,
+        description="Keep a copy of each uploaded PDF in DATA_DIR/uploads (not needed to answer).",
+    )
     trust_proxy_headers: bool = Field(
         default=False,
         description="UI behind a reverse proxy (Caddy): read the browser IP from X-Forwarded-For.",
@@ -162,10 +177,10 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_json: bool = False
 
-    @field_validator("gemini_thinking_budget", mode="before")
+    @field_validator("gemini_thinking_budget", "database_url", mode="before")
     @classmethod
     def _empty_means_none(cls, value: object) -> object:
-        """`GEMINI_THINKING_BUDGET=` (empty) in .env means "do not send the setting"."""
+        """An empty value in .env (``GEMINI_THINKING_BUDGET=``) means "not set"."""
         return None if value == "" else value
 
     @model_validator(mode="after")
@@ -175,6 +190,10 @@ class Settings(BaseSettings):
             raise ValueError("CHUNK_OVERLAP_TOKENS must be smaller than CHUNK_SIZE_TOKENS")
         if self.context_top_k > self.retrieval_top_k:
             raise ValueError("CONTEXT_TOP_K must be <= RETRIEVAL_TOP_K")
+        if self.database_url is not None:
+            scheme = self.database_url.get_secret_value().split("://", 1)[0].lower()
+            if scheme not in ("postgres", "postgresql"):  # never echo the URL: it has a password
+                raise ValueError("DATABASE_URL must start with postgresql://")
         return self
 
     # Derived paths: everything runtime lives under data_dir (gitignored).
