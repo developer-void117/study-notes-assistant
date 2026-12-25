@@ -1,0 +1,62 @@
+# CLAUDE.md — Study Notes Assistant
+
+Instructions for Claude (and humans) working in this repository.
+
+## The bug-log rule (mandatory)
+
+Whenever you hit or fix a bug (failed test, exception, wrong output, bad
+retrieval result, quota or security issue), add an entry to docs/BUGLOG.md
+BEFORE moving on. Newest first, numbered BUG-001, BUG-002... Never delete or
+rewrite old entries; if a fix fails, add a new entry linking the old one. Add a
+regression test where possible.
+
+Use the template at the top of [docs/BUGLOG.md](docs/BUGLOG.md). Keep the
+"Error" field to the key lines only, and **never paste secrets** (API keys,
+`.env` contents, raw request headers) into the log.
+
+## Project at a glance
+
+RAG assistant over course PDFs: upload PDFs → ask questions → answers with
+citations (file + page). Python 3.11.
+
+| Layer      | Location            | Notes |
+|------------|---------------------|-------|
+| Config     | `app/config.py`     | pydantic-settings, reads `.env`. The only place settings are read. |
+| Logging    | `app/logging_config.py` | structlog, JSON or console; secrets are redacted by a processor. |
+| Ingestion  | `app/ingestion/`    | pypdf loader, ~500-token chunker (50 overlap), content-hash skip. |
+| Retrieval  | `app/retrieval/`    | ChromaDB (persistent) + BM25 → RRF fusion → cross-encoder rerank. |
+| LLM        | `app/llm/`          | `base.py` interface; Gemini is the only implementation. Limiter + cache. |
+| RAG        | `app/rag/`          | prompt building + retrieve → rerank → generate. |
+| API        | `app/api/`          | FastAPI, X-API-Key auth, slowapi rate limits. |
+| UI         | `ui/streamlit_app.py` | Talks to the API only. |
+
+## Rules of the road
+
+- **Secrets**: only in `.env` (gitignored). Read them through `app.config.get_settings()`
+  as `SecretStr`. Never print, log or return the Gemini key, the app key, raw
+  headers or full prompts.
+- **Gemini quota is precious (free tier)**: every Gemini call goes through the
+  limiter, the daily counter and the answer cache. Tests and CI must **never**
+  call the real API — mock it.
+- **Embeddings run locally** (sentence-transformers). Ingestion never uses Gemini.
+- Type hints and docstrings on all public functions; use `structlog` loggers
+  (`get_logger(__name__)`), not `print`, in app code.
+- Clients get generic error messages; full details go to server logs only.
+- Pin dependencies: edit `requirements*.in`, then re-lock with `make lock`.
+
+## Commands
+
+```bash
+make install     # create .venv (Python 3.11) and install locked deps
+make lint        # ruff check + ruff format --check
+make test        # pytest
+make audit       # pip-audit + bandit
+```
+
+Windows without `make`: see the equivalent commands in the `Makefile`
+(they are plain `uv` / `.venv` calls).
+
+## Workflow
+
+The project is built in stages (0–7). Stop after each stage, summarise what
+was built, how to run it, and which BUGLOG entries were added.

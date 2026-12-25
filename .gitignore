@@ -1,0 +1,45 @@
+# --- Secrets (never commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Runtime data: uploads, vector store, SQLite (counter/cache) ---
+data/
+*.sqlite
+*.sqlite3
+*.db
+chroma/
+
+# --- Eval outputs ---
+eval/results/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# --- Tooling caches ---
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Model caches (sentence-transformers / HF) ---
+.cache/
+models/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Streamlit local secrets ---
+.streamlit/secrets.toml

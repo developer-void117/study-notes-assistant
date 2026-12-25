@@ -1,0 +1,9 @@
+# Dev / CI tooling. Constrained to the runtime lock so versions never diverge.
+-c requirements.txt
+pytest
+pytest-asyncio
+ruff
+pre-commit
+pip-audit
+bandit[toml]
+reportlab  # builds small test PDFs in fixtures

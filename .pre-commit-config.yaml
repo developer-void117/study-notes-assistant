@@ -1,0 +1,35 @@
+# Install once:  .venv/Scripts/pre-commit install   (Windows)  |  .venv/bin/pre-commit install
+# Run on all files:  pre-commit run --all-files
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: detect-private-key
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: check-merge-conflict
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff-check
+        args: ["--fix"]
+      - id: ruff-format
+
+  # Block any committed .env file, even if .gitignore is bypassed with `git add -f`.
+  - repo: local
+    hooks:
+      - id: forbid-env-files
+        name: forbid .env files
+        entry: ".env files must never be committed (use .env.example)"
+        language: fail
+        files: '(^|/)\.env($|\.(?!example$).+)'

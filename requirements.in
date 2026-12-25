@@ -1,0 +1,26 @@
+# Runtime dependencies (top level). Lock with `make lock` -> requirements.txt (pinned).
+pydantic
+pydantic-settings
+structlog
+
+# Ingestion
+pypdf
+tiktoken
+
+# Retrieval (embeddings + rerank run locally)
+sentence-transformers
+chromadb
+rank-bm25
+
+# LLM
+google-genai
+
+# API
+fastapi
+uvicorn[standard]
+python-multipart
+slowapi
+
+# UI
+streamlit
+httpx

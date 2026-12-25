@@ -1,0 +1,32 @@
+[project]
+name = "study-notes-assistant"
+version = "0.1.0"
+description = "RAG assistant over course PDFs with cited answers (Gemini free tier, local embeddings)."
+requires-python = ">=3.11,<3.12"
+readme = "README.md"
+
+# Dependencies are pinned in requirements.txt / requirements-dev.txt
+# (compiled from requirements.in / requirements-dev.in with `make lock`).
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".venv", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "N", "SIM", "RUF"]
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]  # asserts and fake secrets are fine in tests
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: loads real ML models (embeddings / cross-encoder)",
+]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
