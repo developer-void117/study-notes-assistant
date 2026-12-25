@@ -27,6 +27,39 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-013: Rerank threshold 0.0 wrongly answered "Not found" for 25% of answerable questions
+- Date: 2026-12-25
+- Stage: retrieval
+- Symptom: the first eval run showed perfect ranking (hit-rate@5 = 1.00, MRR = 1.000), but
+  5 of 20 answerable questions (#2, #5, #10, #16, #18) had a top rerank logit below 0.0, so
+  the service would have answered "Not found in your notes" without asking Gemini.
+- Error: per-question top scores -5.42, -0.32, -0.89, -4.23, -2.94 vs threshold 0.0
+- Root cause: the default was a guess ("logit 0 = 50% relevance") made from a handful of
+  near-verbatim CLI queries in stage 2. Paraphrased questions ("Which states can a process
+  be in?") score much lower on ms-marco's scale while still ranking the right page first.
+  Out-of-scope questions score <= -9.60, so the real gap lies between -9.6 and -5.4.
+- Fix: `app/config.py` default `RERANK_SCORE_THRESHOLD = -7.5` (midpoint of the measured gap);
+  `eval/run_eval.py` now reports gate recall and a threshold sweep so this is visible in every
+  run. The prompt's own "Not found" rule remains a second safety net for weak matches.
+- Regression test: `tests/test_eval.py::test_retrieval_quality_does_not_regress` (slow,
+  real models: >= 19/20 answerable pass the gate, all out-of-scope blocked).
+- Lesson: tune thresholds on a labelled set including paraphrases and negatives, and make
+  the eval report every metric that a threshold affects, not just ranking.
+
+## BUG-012: Eval crashed on Windows while deleting its temporary data directory
+- Date: 2026-12-25
+- Stage: tests
+- Symptom: `python eval/run_eval.py` printed the metrics, then crashed before saving the report.
+- Error: `PermissionError: [WinError 32] ... sna-eval-...\chroma\chroma.sqlite3`
+- Root cause: ChromaDB keeps its SQLite file open for the life of the client. Windows cannot
+  delete open files (Linux can), so `TemporaryDirectory` cleanup raised.
+- Fix: `eval/run_eval.py` uses `TemporaryDirectory(ignore_cleanup_errors=True)`; a leftover
+  temp folder is harmless and the OS cleans it up.
+- Regression test: none, because it only reproduces on Windows with a live Chroma client;
+  the eval itself is run on Windows during development and in CI on Linux.
+- Lesson: anything that holds file handles (SQLite, Chroma) must be closed or tolerated
+  before deleting its directory; test scripts end to end on the developer's OS.
+
 ## BUG-011: gitleaks blocked the stage 5 commit on a fake test key
 - Date: 2026-12-25
 - Stage: security

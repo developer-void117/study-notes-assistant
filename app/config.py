@@ -91,7 +91,12 @@ class Settings(BaseSettings):
     retrieval_top_k: int = Field(default=20, ge=1, le=200)
     rerank_top_k: int = Field(default=5, ge=1, le=20)
     rerank_score_threshold: float = Field(
-        default=0.0, description="Below this top cross-encoder score -> 'Not found in your notes'."
+        default=-7.5,
+        description=(
+            "Below this top cross-encoder logit -> 'Not found in your notes'. -7.5 is the midpoint "
+            "of the gap measured by eval/run_eval.py: answerable >= -5.4, off-topic <= -9.6 "
+            "(BUG-013). Re-tune with the eval's threshold sweep on your own notes."
+        ),
     )
     rrf_k: int = Field(default=60, ge=1, description="Reciprocal rank fusion constant.")
 
