@@ -104,6 +104,13 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8501"])
     api_base_url: str = "http://localhost:8000"
 
+    # --- UI ---
+    trust_proxy_headers: bool = Field(
+        default=False,
+        description="UI behind a reverse proxy (Caddy): read the browser IP from X-Forwarded-For.",
+    )
+    ui_request_timeout_seconds: float = Field(default=120.0, gt=0)
+
     # --- Server ---
     warmup_models: bool = Field(default=True, description="Load ML models at API startup.")
     enable_api_docs: bool = Field(default=False, description="Expose /docs (keep off in prod).")

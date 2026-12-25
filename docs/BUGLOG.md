@@ -27,6 +27,50 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-011: gitleaks blocked the stage 5 commit on a fake test key
+- Date: 2026-12-25
+- Stage: security
+- Symptom: `git commit` failed in the pre-commit hook; nothing was committed or pushed.
+- Error: `RuleID: generic-api-key ... File: tests/test_ui.py Line: 17` (2 findings)
+- Root cause: the test used a high-entropy literal `"key-for-tests-..."` next to the word
+  "key", which matches gitleaks' generic API-key rule. It was fake, but the scanner cannot
+  know that, and that is the behaviour we want from it.
+- Fix: `tests/test_ui.py` builds an obviously fake, low-entropy key at runtime
+  (`"test" + "x" * 20`). No allowlist was added, so a real key pasted into a test is still
+  caught.
+- Regression test: the gitleaks pre-commit hook and CI job themselves.
+- Lesson: write test secrets as obviously fake, low-entropy values from the start, and
+  re-stage files after fixing them (pre-commit checks the staged copy).
+
+## BUG-010: Uploader advertised "200MB per file" while the API allows 20 MB
+- Date: 2026-12-25
+- Stage: UI
+- Symptom: desktop screenshot showed "200MB per file • PDF" under the upload button; a user
+  could pick a 150 MB file, wait for the upload, then get a 413.
+- Error: none (misleading UI text, seen in the Playwright screenshot)
+- Root cause: Streamlit's own `server.maxUploadSize` defaults to 200 MB and is configured
+  separately from the app's `MAX_UPLOAD_MB`.
+- Fix: added `.streamlit/config.toml` with `maxUploadSize = 20`; it also hides the developer
+  toolbar (`toolbarMode = "minimal"`) and browser tracebacks (`showErrorDetails = "none"`).
+- Regression test: `tests/test_ui.py::test_streamlit_upload_limit_matches_api_limit`
+- Lesson: when two layers enforce the same limit, test that their values agree.
+
+## BUG-009: Page title hidden behind Streamlit's fixed header on phones
+- Date: 2026-12-25
+- Stage: UI
+- Symptom: at 390 px width only the bottom of the "Study Notes Assistant" title was visible
+  under the top toolbar.
+- Error: none (visual; found with Playwright screenshots at 390x844 and 360x740)
+- Root cause: my mobile media query set `padding: 1rem ...` on the main container,
+  overriding the top padding Streamlit reserves for its fixed header.
+- Fix: `ui/streamlit_app.py` keeps `3.75rem` top padding in the mobile rule. Re-checked at
+  360 px, 390 px, 820 px and 1440 px: title visible, no horizontal overflow
+  (`scrollWidth <= innerWidth`).
+- Regression test: none, because it is a visual layout issue; it is covered by the screenshot
+  check described in the README (Playwright + `scrollWidth` assertion).
+- Lesson: when overriding framework CSS, override single properties (`padding-left`)
+  instead of shorthands that silently reset others; always look at real screenshots.
+
 ## BUG-008: bandit B608 on the chunk-id lookup query
 - Date: 2026-12-25
 - Stage: security

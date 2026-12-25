@@ -1,0 +1,15 @@
+# Streamlit settings (no secrets here; secrets live in .env).
+[server]
+headless = true
+maxUploadSize = 20            # MB; keep in sync with MAX_UPLOAD_MB (the API enforces it too)
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"       # hide the developer "Deploy" menu
+showErrorDetails = "none"     # never show tracebacks to users
+
+[runner]
+magicEnabled = false
