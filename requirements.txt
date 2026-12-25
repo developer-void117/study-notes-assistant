@@ -303,9 +303,7 @@ referencing==0.37.0
     #   jsonschema
     #   jsonschema-specifications
 regex==2026.12.19
-    # via
-    #   tiktoken
-    #   transformers
+    # via transformers
 requests==2.34.2
     # via
     #   google-auth
@@ -313,7 +311,6 @@ requests==2.34.2
     #   kubernetes
     #   requests-oauthlib
     #   streamlit
-    #   tiktoken
 requests-oauthlib==2.0.0
     # via kubernetes
 rich==15.0.0
@@ -358,8 +355,6 @@ tenacity==9.1.4
     #   google-genai
 threadpoolctl==3.8.0
     # via scikit-learn
-tiktoken==0.14.0
-    # via -r requirements.in
 tokenizers==0.23.3
     # via
     #   chromadb
@@ -376,7 +371,9 @@ tqdm==4.70.2
     #   sentence-transformers
     #   transformers
 transformers==5.27.1
-    # via sentence-transformers
+    # via
+    #   -r requirements.in
+    #   sentence-transformers
 truststore==0.10.5
     # via
     #   httpcore2

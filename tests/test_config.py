@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 import pytest
 import structlog
@@ -49,6 +50,22 @@ def test_derived_paths_live_under_data_dir(settings: Settings) -> None:
     assert settings.max_upload_bytes == 20 * 1024 * 1024
 
 
+@pytest.mark.parametrize("name", ["httpx", "httpx2", "httpcore.http11", "google_genai.models"])
+def test_third_party_info_logs_are_suppressed(
+    name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression test for BUG-003: logger names change between versions (httpx -> httpx2)."""
+    configure_logging("INFO")
+    logging.getLogger(name).info("HTTP Request: GET https://example.com/?key=abc")
+    logging.getLogger(name).warning("third-party warning stays visible")
+    logging.getLogger("app.something").info("own info stays visible")
+    out = capsys.readouterr().out
+    assert "HTTP Request" not in out
+    assert "third-party warning stays visible" in out
+    assert "own info stays visible" in out
+    logging.getLogger().handlers.clear()
+
+
 def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     structlog.reset_defaults()
     configure_logging("INFO", json_logs=True)
@@ -68,3 +85,10 @@ def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     assert record["prompt_tokens"] == 123  # usage counters must stay visible
     assert fake_google_key not in line
     logging.getLogger().handlers.clear()
+
+
+def test_hf_models_are_pinned_to_commit_hashes() -> None:
+    """Regression test for BUG-004: models must not track a moving branch like `main`."""
+    s = Settings(_env_file=None)
+    for revision in (s.embedding_model_revision, s.reranker_model_revision):
+        assert re.fullmatch(r"[0-9a-f]{40}", revision), revision

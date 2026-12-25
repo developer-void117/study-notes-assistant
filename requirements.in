@@ -5,10 +5,11 @@ structlog
 
 # Ingestion
 pypdf
-tiktoken
+# token counting uses the embedding model tokenizer (transformers)
 
 # Retrieval (embeddings + rerank run locally)
 sentence-transformers
+transformers
 chromadb
 rank-bm25
 

@@ -57,12 +57,19 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=PROJECT_ROOT / "data")
 
     # --- Models (run locally) ---
+    # Pinned to exact Hugging Face commits (supply chain: a changed/compromised model repo
+    # must not be pulled silently; BUG-004). Update deliberately, like a dependency bump.
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model_revision: str = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_model_revision: str = "233902d25c440f23af6f7d6e94d2946bac0bee0a"
 
     # --- Chunking / retrieval ---
     chunk_size_tokens: int = Field(default=500, ge=50, le=2000)
     chunk_overlap_tokens: int = Field(default=50, ge=0)
+    min_chunk_tokens: int = Field(
+        default=5, ge=1, description="Drop tiny fragments (page numbers, stray headers)."
+    )
     retrieval_top_k: int = Field(default=20, ge=1, le=200)
     rerank_top_k: int = Field(default=5, ge=1, le=20)
     rerank_score_threshold: float = Field(

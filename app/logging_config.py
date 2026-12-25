@@ -44,13 +44,39 @@ def redact_secrets(
     return event_dict
 
 
+# Third-party loggers that are chatty and/or log full request URLs. Matched by PREFIX,
+# because names change between versions (e.g. httpx logs as "httpx2" now: BUG-003).
+NOISY_LOGGER_PREFIXES: tuple[str, ...] = (
+    "httpx",
+    "httpcore",
+    "urllib3",
+    "requests",
+    "google",
+    "huggingface_hub",
+    "filelock",
+    "chromadb",
+    "sentence_transformers",
+    "transformers",
+)
+
+
+class ThirdPartyNoiseFilter(logging.Filter):
+    """Drop INFO/DEBUG records from third-party loggers; keep their warnings and errors."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return False for low-level records from any noisy logger prefix."""
+        if record.levelno >= logging.WARNING:
+            return True
+        return not record.name.startswith(NOISY_LOGGER_PREFIXES)
+
+
 def configure_logging(level: str = "INFO", json_logs: bool = False) -> None:
     """Configure structlog + stdlib logging for the whole process."""
     log_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=log_level, force=True)
-    # Third-party libraries can be chatty (and httpx logs full URLs); keep them quiet.
-    for noisy in ("httpx", "httpcore", "urllib3", "chromadb", "sentence_transformers"):
-        logging.getLogger(noisy).setLevel(max(log_level, logging.WARNING))
+    # Filter at the handler, so loggers created later (or renamed) are covered too.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(ThirdPartyNoiseFilter())
 
     renderer: Any = (
         structlog.processors.JSONRenderer() if json_logs else structlog.dev.ConsoleRenderer()
