@@ -27,6 +27,53 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-016: gitleaks blocked a commit again on a fake key, in the CI workflow (recurrence of BUG-011)
+- Date: 2026-12-25
+- Stage: security
+- Symptom: the stage 7a commit failed in the pre-commit gitleaks hook; nothing was committed.
+- Error: `RuleID: generic-api-key ... File: .github/workflows/ci.yml Line: 119`
+- Root cause: the Docker smoke test passed `-e APP_API_KEY=ci-smoke-key-...`, a high-entropy
+  literal. Same mistake as BUG-011: the lesson was recorded but not applied to new files.
+- Fix: the workflow generates a random key per run (`openssl rand -hex 24`), uses it for
+  the 401/200 checks, and greps the container logs for that exact value.
+- Regression test: the gitleaks hook/CI job, plus the smoke test's log-leak check.
+- Lesson: follow-up to BUG-011: random-per-run secrets are better than obviously fake
+  literals, because they also make "did the secret leak into logs?" checks meaningful.
+
+## BUG-015: Build-time model check relied on `assert` (and a CI check that could not fail)
+- Date: 2026-12-25
+- Stage: Docker
+- Symptom: (1) bandit B101 on `scripts/download_models.py`; (2) in review, the CI smoke
+  test's "API key not in logs" line `! docker logs api | grep -q KEY` could never fail.
+- Error: `B101:assert_used ... scripts\download_models.py:25`
+- Root cause: (1) `assert` statements are removed under `python -O`, so the Docker build's
+  model smoke test could silently pass. (2) bash's `set -e` ignores commands prefixed with
+  `!`, so a leaked key would not have failed the step.
+- Fix: explicit checks that `raise SystemExit` in `scripts/download_models.py`; the CI step
+  now uses `if docker logs api | grep -q KEY; then exit 1; fi`.
+- Regression test: bandit in CI; the smoke test itself runs on every push.
+- Lesson: never use `assert` for runtime checks outside tests, and remember `set -e`
+  exceptions (`!`, `&&`/`||` chains, `if` conditions) when writing CI assertions.
+
+## BUG-014: pip-audit found unfixed vulnerabilities in chromadb, orjson and pillow
+- Date: 2026-12-25
+- Stage: security
+- Symptom: first `pip-audit` run (preparing CI) reported 13 advisories in 3 packages, and
+  silently skipped `torch` because the CPU build's version (`2.16.0+cpu`) is not on PyPI.
+- Error: `chromadb 1.5.9 PYSEC-2026-311 ...`, `orjson 3.13.0 PYSEC-2026-4403..4406`,
+  `pillow 13.0.0 CVE-2026-137940`; `torch Dependency not found on PyPI and could not be audited`
+- Root cause: the pinned versions are the newest releases and no fixed versions exist yet
+  (`fix_versions: []`; `--upgrade` resolves to the same versions). Separately, the audit
+  tooling cannot map local version labels (`+cpu`) to upstream advisories.
+- Fix: reviewed exposure (chromadb issues are in its HTTP server/RBAC, unused in embedded
+  mode; orjson and pillow are never imported by our code and only see our own data).
+  Accepted exactly these IDs in `.pip-audit-ignore` with reasons and a review date;
+  `scripts/audit_deps.sh` fails on anything else and audits torch via its upstream version.
+  Locks are now universal (Linux/Windows/macOS), CPU-only torch, with sha256 hashes.
+- Regression test: the `audit` job in `.github/workflows/ci.yml` (fails on any new advisory).
+- Lesson: an ignore list is only acceptable with per-ID justification and an expiry; and
+  check what an audit tool *skips*, not only what it reports.
+
 ## BUG-013: Rerank threshold 0.0 wrongly answered "Not found" for 25% of answerable questions
 - Date: 2026-12-25
 - Stage: retrieval

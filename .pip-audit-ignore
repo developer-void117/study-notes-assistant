@@ -1,0 +1,11 @@
+# Vulnerabilities accepted after review (BUG-014). Format: <ID> <reason>. Review by 2027-01-31.
+# CI fails on ANY vulnerability not listed here. Remove a line as soon as a fixed version ships.
+PYSEC-2026-311  chromadb: Chroma HTTP server pre-auth code injection. We only use the embedded PersistentClient; no Chroma server is started or exposed.
+PYSEC-2026-3813 chromadb: server authorization bypass. Not applicable to embedded mode.
+PYSEC-2026-3814 chromadb: authenticated code injection via the server API. Not applicable to embedded mode.
+PYSEC-2026-3815 chromadb: SimpleRBACAuthorizationProvider flaw. We use no Chroma auth provider.
+PYSEC-2026-4403 orjson: loads() key-hash collision. Never imported by our code; Chroma only parses data we created.
+PYSEC-2026-4404 orjson: dumps() compact serializer overflow. Same: internal use on our own data only.
+PYSEC-2026-4405 orjson: loads() on non-contiguous memoryview. Same.
+PYSEC-2026-4406 orjson: dumps() nested-array out-of-bounds write. Same.
+CVE-2026-137940 pillow: ImageMath integer division overflow. Pillow is a Streamlit dependency; we never process user images or use ImageMath.

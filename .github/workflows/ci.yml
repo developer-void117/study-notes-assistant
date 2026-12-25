@@ -1,0 +1,184 @@
+# CI: lint, tests (Gemini always mocked), dependency audit, SAST, secret scan, Docker build.
+# CD: on main, publish the image to GHCR (amd64 + arm64) and, if deploy secrets exist,
+#     roll it out to the server over SSH.
+# Actions are pinned to full commit SHAs (tags can be moved; SHAs cannot).
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.13"
+  PYTHON_VERSION: "3.11"
+  # Belt and braces: CI must never reach the real Gemini API.
+  GEMINI_API_KEY: ""
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Ruff (lint + format)
+        run: |
+          RUFF=$(grep -E '^ruff==' requirements-dev.txt | cut -d' ' -f1)
+          uvx "$RUFF" check .
+          uvx "$RUFF" format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "requirements*.txt"
+      - name: Install locked dependencies (CPU-only torch, hashes verified)
+        run: |
+          uv venv --python "$PYTHON_VERSION" .venv
+          uv pip sync --torch-backend cpu --python .venv/bin/python requirements.txt requirements-dev.txt
+      - name: Cache pinned Hugging Face models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ hashFiles('app/config.py') }}
+      - name: Pytest (unit, API, security, slow model tests)
+        run: .venv/bin/python -m pytest -ra
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Install audit tools (pinned in requirements-dev.txt)
+        run: |
+          uv venv --python "$PYTHON_VERSION" .tools
+          PINS=$(grep -E '^(pip-audit|bandit)==' requirements-dev.txt | cut -d' ' -f1 | tr '\n' ' ')
+          uv pip install --python .tools/bin/python $PINS "bandit[toml]"
+      - name: pip-audit (fails on any advisory not reviewed in .pip-audit-ignore)
+        run: PIP_AUDIT=.tools/bin/pip-audit sh scripts/audit_deps.sh
+      - name: bandit (static security analysis)
+        run: .tools/bin/bandit -c pyproject.toml -r app scripts ui eval
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the full history, not just the last commit
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    needs: [lint, test, audit, gitleaks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image (amd64) for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: study-notes-assistant:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test (read-only FS, non-root, offline models, no secrets in image)
+        run: |
+          set -eu
+          # Random per-run key: no secret-looking literal in the repo (BUG-016).
+          SMOKE_KEY="$(openssl rand -hex 24)"
+          docker run --rm study-notes-assistant:ci sh -c 'test "$(id -u)" = 10001'
+          docker run --rm study-notes-assistant:ci sh -c 'test ! -e /app/.env && test ! -e /app/data/app.sqlite3'
+          docker run --rm --read-only --tmpfs /tmp -e DATA_DIR=/tmp/data \
+            study-notes-assistant:ci python -c "from app.config import get_settings; from app.container import Container; c = Container(get_settings()); print(c.retriever.search('smoke test'))"
+          docker run -d --name api --read-only --tmpfs /tmp -e DATA_DIR=/tmp/data \
+            -e APP_API_KEY="$SMOKE_KEY" -e WARMUP_MODELS=false -p 8000:8000 study-notes-assistant:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8000/health && break; sleep 2; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8000/ask)" = "401"
+          # NB: `! cmd` does not trip `set -e`, so check explicitly.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: $SMOKE_KEY" localhost:8000/usage)" = "200"
+          if docker logs api 2>&1 | grep -q "$SMOKE_KEY"; then echo "API key leaked into logs"; exit 1; fi
+          docker rm -f api
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: Build and push multi-arch image (amd64 + arm64)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  deploy:
+    # Runs only on main, after the image is published, and only when the
+    # DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY repository secrets are configured.
+    needs: [docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      HAS_DEPLOY_TARGET: ${{ secrets.DEPLOY_HOST != '' }}
+    steps:
+      - name: Skip (no deploy target configured)
+        if: env.HAS_DEPLOY_TARGET != 'true'
+        run: echo "No DEPLOY_HOST secret set; image published to GHCR only."
+      - name: Roll out over SSH
+        if: env.HAS_DEPLOY_TARGET == 'true'
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script_stop: true
+          script: |
+            cd ~/study-notes-assistant
+            git pull --ff-only
+            docker compose pull
+            docker compose --profile https up -d --remove-orphans
+            docker image prune -f

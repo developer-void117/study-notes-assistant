@@ -1,0 +1,77 @@
+# Study Notes Assistant: API + UI (+ optional Caddy for HTTPS).
+#
+#   docker compose up -d --build                  # local: http://localhost:8501
+#   DOMAIN=notes.example.com docker compose --profile https up -d   # public, automatic HTTPS
+#
+# Secrets come from .env at runtime only (never baked into the image).
+
+name: study-notes-assistant
+
+x-hardening: &hardening
+  image: ${IMAGE:-ghcr.io/developer-void117/study-notes-assistant:latest}
+  build: .
+  restart: unless-stopped
+  read_only: true            # immutable root filesystem
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  api:
+    <<: *hardening
+    env_file: .env
+    environment:
+      CORS_ORIGINS: '["http://localhost:8501"]'
+    volumes:
+      - notes-data:/app/data   # vectors, SQLite (counter, cache, registry), uploads
+    expose:
+      - "8000"                 # internal only: reachable by the UI, not from the internet
+    mem_limit: 3g
+
+  ui:
+    <<: *hardening
+    env_file: .env
+    environment:
+      API_BASE_URL: http://api:8000
+      GEMINI_API_KEY: ""       # least privilege: the UI never needs the Gemini key
+    command:
+      ["streamlit", "run", "ui/streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    ports:
+      # Localhost only by default. Set UI_BIND=0.0.0.0 to expose it without Caddy.
+      - "${UI_BIND:-127.0.0.1}:8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+    mem_limit: 1g
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - ui
+
+volumes:
+  notes-data:
+  caddy-data:
+  caddy-config:

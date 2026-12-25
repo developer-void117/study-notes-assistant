@@ -1,0 +1,17 @@
+# Automatic HTTPS (Let's Encrypt) in front of the Streamlit UI.
+# Set DOMAIN to a DNS name pointing at this server, and TRUST_PROXY_HEADERS=true in .env
+# so per-user rate limits see real visitor IPs.
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# Streamlit uses a WebSocket; Caddy proxies it transparently.
+	reverse_proxy ui:8501
+}

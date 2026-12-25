@@ -6,6 +6,8 @@ else
   BIN := .venv/bin
 endif
 PY := $(BIN)/python
+# One cross-platform lock, CPU-only torch, sha256 hashes for every package.
+LOCK_FLAGS := --universal --torch-backend cpu --python-version 3.11 --generate-hashes
 
 .PHONY: venv lock install lint format test audit precommit clean api ui samples eval
 
@@ -13,11 +15,11 @@ venv:
 	uv venv --python 3.11 .venv
 
 lock:  ## Re-pin dependencies after editing requirements*.in
-	uv pip compile requirements.in -o requirements.txt --python-version 3.11
-	uv pip compile requirements-dev.in -o requirements-dev.txt --python-version 3.11
+	uv pip compile requirements.in -o requirements.txt $(LOCK_FLAGS)
+	uv pip compile requirements-dev.in -o requirements-dev.txt $(LOCK_FLAGS)
 
 install: venv
-	uv pip sync --python $(PY) requirements.txt requirements-dev.txt
+	uv pip sync --torch-backend cpu --python $(PY) requirements.txt requirements-dev.txt
 	$(BIN)/pre-commit install
 
 lint:
@@ -32,7 +34,7 @@ test:
 	$(PY) -m pytest
 
 audit:
-	$(BIN)/pip-audit -r requirements.txt
+	PIP_AUDIT=$(BIN)/pip-audit sh scripts/audit_deps.sh
 	$(BIN)/bandit -c pyproject.toml -r app scripts ui
 
 precommit:
