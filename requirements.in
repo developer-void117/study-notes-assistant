@@ -2,6 +2,7 @@
 pydantic
 pydantic-settings
 structlog
+tzdata  # zoneinfo data for America/Los_Angeles quota resets on Windows / slim images
 
 # Ingestion
 pypdf

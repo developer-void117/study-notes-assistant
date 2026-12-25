@@ -54,6 +54,8 @@ make audit       # pip-audit + bandit
 
 python -m app.ingestion <pdfs or folders> [--list] [--show-chunks N]   # ingest via CLI
 python -m app.retrieval "question"                                     # search via CLI
+python -m app.rag "question"                                           # ask (uses Gemini)
+python scripts/check_gemini.py [--list-models]                         # verify key + model
 python scripts/make_sample_pdf.py                                      # sample PDFs from eval/corpus
 ```
 

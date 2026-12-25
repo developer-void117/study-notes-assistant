@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -33,8 +33,11 @@ class Settings(BaseSettings):
         default=None, description="Gemini API key. Only needed from stage 3 (generation)."
     )
     gemini_model: str = Field(
-        default="gemini-2.5-flash-lite",
-        description="Free-tier Flash/Flash-Lite model. Confirm on AI Studio's Rate limit page.",
+        default="gemini-flash-lite-latest",
+        description=(
+            "Free-tier Flash-Lite/Flash model. Confirm on AI Studio's Rate limit page "
+            "(`python scripts/check_gemini.py --list-models` lists what your key can use)."
+        ),
     )
     gemini_rpm: int = Field(default=8, ge=1, description="Requests per minute cap.")
     gemini_tpm: int = Field(default=200_000, ge=1, description="Tokens per minute cap.")
@@ -42,6 +45,17 @@ class Settings(BaseSettings):
     gemini_max_output_tokens: int = Field(default=800, ge=16, le=8192)
     gemini_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     gemini_max_retries: int = Field(default=3, ge=0, le=5)
+    gemini_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    gemini_thinking_budget: int | None = Field(
+        default=0,
+        description=(
+            "Thinking tokens count against max_output_tokens, so thinking is off (0) by "
+            "default. Leave empty to omit the setting for models that reject it."
+        ),
+    )
+    gemini_max_wait_seconds: float = Field(
+        default=20.0, ge=0, description="Longest the app-wide RPM/TPM limiter waits before failing."
+    )
     gemini_reset_timezone: str = Field(
         default="America/Los_Angeles", description="Google resets daily quota at midnight here."
     )
@@ -52,6 +66,10 @@ class Settings(BaseSettings):
 
     # --- App auth (separate from the Gemini key) ---
     app_api_key: SecretStr | None = Field(default=None, description="Clients send it as X-API-Key.")
+    ui_password: SecretStr | None = Field(
+        default=None,
+        description="Optional password gate for the Streamlit UI (set it when public).",
+    )
 
     # --- Storage ---
     data_dir: Path = Field(default=PROJECT_ROOT / "data")
@@ -89,6 +107,12 @@ class Settings(BaseSettings):
     # --- Logging ---
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_json: bool = False
+
+    @field_validator("gemini_thinking_budget", mode="before")
+    @classmethod
+    def _empty_means_none(cls, value: object) -> object:
+        """`GEMINI_THINKING_BUDGET=` (empty) in .env means "do not send the setting"."""
+        return None if value == "" else value
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Settings:
