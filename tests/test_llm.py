@@ -222,6 +222,7 @@ def gemini(
 
 def test_generate_success_records_usage(settings: Settings, guard: QuotaGuard) -> None:
     fake = FakeGenAI("Answer [1]")
+    settings = settings.model_copy(update={"gemini_model": "gemini-2.5-flash-lite"})
     response = gemini(settings, guard, fake, []).generate("sys", "prompt")
     assert response.text == "Answer [1]" and response.usage.prompt_tokens == 120
     snap = guard.counter.snapshot()
@@ -327,3 +328,23 @@ def test_thinking_budget_can_be_omitted(guard: QuotaGuard, tmp_path: Path) -> No
     fake = FakeGenAI("ok")
     GeminiClient(s, guard, sdk_client=fake).generate("s", "p")
     assert fake.last_config.thinking_config is None
+
+
+@pytest.mark.parametrize(
+    ("model", "sent"),
+    [
+        ("gemini-2.5-flash-lite", True),
+        ("models/gemini-2.5-flash", True),
+        ("gemini-3.5-flash-lite", False),
+        ("gemini-3.8-flash", False),
+        ("gemini-2.0-flash", False),
+    ],
+)
+def test_thinking_budget_only_sent_to_models_that_accept_it(
+    model: str, sent: bool, guard: QuotaGuard, tmp_path: Path
+) -> None:
+    """Regression test for BUG-017: Gemini 3.x rejects thinking_budget with 400."""
+    s = Settings(_env_file=None, data_dir=tmp_path, gemini_api_key="k", gemini_model=model)
+    fake = FakeGenAI("ok")
+    GeminiClient(s, guard, sdk_client=fake).generate("s", "p")
+    assert (fake.last_config.thinking_config is not None) is sent

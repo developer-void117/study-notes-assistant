@@ -289,7 +289,7 @@ def test_usage_reports_counts_and_reset_time(tmp_path: Path) -> None:
     assert usage["requests_used"] == 1 and usage["cache_hits"] == 1
     assert usage["requests_remaining"] == usage["requests_limit"] - 1
     assert "IST" in usage["reset_at_display"]
-    assert usage["model"] == "gemini-flash-lite-latest"
+    assert usage["model"] == "gemini-3.5-flash-lite"
 
 
 def test_cors_allows_only_streamlit_origin(client: TestClient) -> None:

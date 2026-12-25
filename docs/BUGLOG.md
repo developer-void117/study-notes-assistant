@@ -27,6 +27,37 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-018: Log redaction and gitleaks did not recognise the newer "AQ." Google API keys
+- Date: 2026-12-25
+- Stage: security
+- Symptom: the first real key from AI Studio starts with `AQ.`, not `AIza`. A test showed
+  gitleaks' default rules report "no leaks found" for a random `AQ.` key, and the log
+  redaction regex only masked `AIza...` values.
+- Error: `gitleaks dir <sample>` -> "no leaks found" (default config)
+- Root cause: both safety nets were written for the classic `AIza` key format only. Field-name
+  redaction (`api_key`, `token`...) still worked, and the app never logs the key, so nothing
+  leaked; the value-based defence in depth was the part missing.
+- Fix: `app/logging_config.py` masks `AQ.` + 30 or more key characters as well; new `.gitleaks.toml` extends
+  the default rules with a `google-api-key-aq` rule (verified: the same sample is now caught).
+- Regression test: `tests/test_config.py::test_logger_redacts_secrets` (fake `AQ.` key).
+- Lesson: secret-shape rules go stale when providers change formats; when a real credential
+  arrives, check its shape against every scanner and redactor.
+
+## BUG-017: Gemini 3.x rejected the request with 400 INVALID_ARGUMENT (thinking_budget)
+- Date: 2026-12-25
+- Stage: LLM
+- Symptom: `scripts/check_gemini.py` failed with `gemini-3.5-flash-lite` (the newest free-tier
+  Flash-Lite on this key); the old default `gemini-flash-lite-latest` alias returned 404.
+- Error: `400 INVALID_ARGUMENT: Request contains an invalid argument.`
+- Root cause: we always sent `ThinkingConfig(thinking_budget=0)`. Only Gemini 2.5 models accept
+  `thinking_budget`; Gemini 3.x rejects it. The `-latest` alias isn't offered for this key at all.
+- Fix: `app/llm/gemini.py` sends `thinking_budget` only to `gemini-2.5-*` models
+  (`supports_thinking_budget`); default `GEMINI_MODEL` is now `gemini-3.5-flash-lite`, verified
+  with a real request (it reports 0 thinking tokens without the setting).
+- Regression test: `tests/test_llm.py::test_thinking_budget_only_sent_to_models_that_accept_it`.
+- Lesson: provider "optional" parameters are model-specific; verify defaults against a real
+  key early (stage 3) instead of only against mocks.
+
 ## BUG-016: gitleaks blocked a commit again on a fake key, in the CI workflow (recurrence of BUG-011)
 - Date: 2026-12-25
 - Stage: security

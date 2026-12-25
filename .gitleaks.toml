@@ -1,0 +1,10 @@
+# gitleaks configuration: the built-in rules plus Google's newer "AQ." API-key format,
+# which the default ruleset (written for "AIza..." keys) does not recognise (BUG-018).
+[extend]
+useDefault = true
+
+[[rules]]
+id = "google-api-key-aq"
+description = "Google API key (AQ. format from AI Studio)"
+regex = '''\bAQ\.[0-9A-Za-z_\-]{40,}'''
+keywords = ["aq."]

@@ -22,7 +22,8 @@ _SENSITIVE_KEY = re.compile(
     re.IGNORECASE,
 )
 # Defence in depth: values that look like Google API keys are masked wherever they appear.
-_GOOGLE_KEY_VALUE = re.compile(r"AIza[0-9A-Za-z_\-]{30,}")
+# Two formats: classic "AIza..." keys and the newer "AQ." keys from AI Studio (BUG-018).
+_GOOGLE_KEY_VALUE = re.compile(r"AIza[0-9A-Za-z_\-]{30,}|\bAQ\.[0-9A-Za-z_\-]{30,}")
 REDACTED = "[REDACTED]"
 
 

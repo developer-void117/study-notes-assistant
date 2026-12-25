@@ -71,12 +71,14 @@ def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     configure_logging("INFO", json_logs=True)
     log = get_logger("test")
     fake_google_key = "AIza" + "x" * 35
+    fake_aq_key = "AQ." + "x" * 45  # newer AI Studio key format (BUG-018)
     log.info(
         "event",
         api_key="sk-should-not-appear",
         prompt="full prompt text",
         prompt_tokens=123,
         note=f"key is {fake_google_key}",
+        other=f"new key {fake_aq_key} here",
     )
     line = capsys.readouterr().out.strip().splitlines()[-1]
     record = json.loads(line)
@@ -84,6 +86,7 @@ def test_logger_redacts_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     assert record["prompt"] == REDACTED
     assert record["prompt_tokens"] == 123  # usage counters must stay visible
     assert fake_google_key not in line
+    assert fake_aq_key not in line
     logging.getLogger().handlers.clear()
 
 

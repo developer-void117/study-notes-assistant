@@ -33,7 +33,7 @@ class Settings(BaseSettings):
         default=None, description="Gemini API key. Only needed from stage 3 (generation)."
     )
     gemini_model: str = Field(
-        default="gemini-flash-lite-latest",
+        default="gemini-3.5-flash-lite",
         description=(
             "Free-tier Flash-Lite/Flash model. Confirm on AI Studio's Rate limit page "
             "(`python scripts/check_gemini.py --list-models` lists what your key can use)."
@@ -50,7 +50,8 @@ class Settings(BaseSettings):
         default=0,
         description=(
             "Thinking tokens count against max_output_tokens, so thinking is off (0) by "
-            "default. Leave empty to omit the setting for models that reject it."
+            "default. Only sent to Gemini 2.5 models: newer models reject thinking_budget "
+            "(BUG-017). Leave empty to never send it."
         ),
     )
     gemini_max_wait_seconds: float = Field(

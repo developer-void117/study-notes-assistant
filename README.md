@@ -101,7 +101,7 @@ uv pip sync --python .venv\Scripts\python.exe --torch-backend cpu requirements.t
 | Variable | Value |
 |---|---|
 | `GEMINI_API_KEY` | Your key from AI Studio. |
-| `GEMINI_MODEL` | A Flash or Flash-Lite model **your free tier allows**. Open AI Studio → *Rate limit* and copy a model name listed there (e.g. `gemini-flash-lite-latest` or a specific `gemini-…-flash-lite` version). |
+| `GEMINI_MODEL` | A Flash or Flash-Lite model **your free tier allows**. Open AI Studio → *Rate limit* and copy a model name listed there (the default `gemini-3.5-flash-lite` was verified on a free-tier key in Dec 2026; `python scripts/check_gemini.py --list-models` shows what your key can call). |
 | `GEMINI_RPM` / `GEMINI_TPM` / `GEMINI_RPD` | ~80% of the numbers on that Rate limit page (the defaults 8 / 200000 / 200 assume 10 / 250k / 250). |
 | `APP_API_KEY` | `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `UI_PASSWORD` | Optional locally; **required** before going online. |
@@ -327,7 +327,7 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Challenges faced
 
-Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (16 entries), where every bug is recorded with
+Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (18 entries), where every bug is recorded with
 its root cause, fix, regression test and lesson.
 
 - **A threshold that looked fine but wasn't (BUG-013).** The first "Not found" threshold

@@ -39,6 +39,14 @@ PLACEHOLDER_KEYS = {"", "your-key-here"}
 PLACEHOLDER_MODELS = {"", "free-tier-flash-model-from-ai-studio"}
 _MAX_BACKOFF_SECONDS = 60.0
 _DURATION = re.compile(r"^\s*([\d.]+)s\s*$")
+# Only Gemini 2.5 models accept ``thinking_budget``; Gemini 3.x answers 400 INVALID_ARGUMENT
+# to it (BUG-017), and 2.0 / Gemma models have no thinking at all.
+_THINKING_BUDGET_MODELS = re.compile(r"^(models/)?gemini-2\.5-", re.IGNORECASE)
+
+
+def supports_thinking_budget(model: str) -> bool:
+    """True if ``model`` accepts ``ThinkingConfig(thinking_budget=...)``."""
+    return bool(_THINKING_BUDGET_MODELS.match(model.strip()))
 
 
 # --------------------------------------------------------------------------- error mapping
@@ -175,7 +183,7 @@ class GeminiClient(LLMClient):
             "max_output_tokens": s.gemini_max_output_tokens,
             "temperature": s.gemini_temperature,
         }
-        if s.gemini_thinking_budget is not None:
+        if s.gemini_thinking_budget is not None and supports_thinking_budget(self.model):
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_budget=s.gemini_thinking_budget
             )
