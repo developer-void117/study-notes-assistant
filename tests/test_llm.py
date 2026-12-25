@@ -18,7 +18,7 @@ from app.llm.base import (
 )
 from app.llm.cache import AnswerCache
 from app.llm.gemini import GeminiClient, classify_error, parse_retry_delay
-from app.llm.limiter import DailyRequestCounter, QuotaGuard, RateLimiter, TokenBucket
+from app.llm.limiter import DailyRequestCounter, QuotaGuard, RateLimiter, SlidingWindow
 from tests.fakes import FakeGenAI, api_error
 
 
@@ -37,17 +37,31 @@ class FakeClock:
         self.now += seconds
 
 
-# --------------------------------------------------------------------------- token bucket
-def test_token_bucket_refills_continuously() -> None:
+# --------------------------------------------------------------------------- sliding window
+def test_sliding_window_never_exceeds_the_limit_in_any_minute() -> None:
+    """Regression test for BUG-020: a full token bucket allowed 2x the limit in minute one."""
     clock = FakeClock()
-    bucket = TokenBucket(capacity=6, per_seconds=60, clock=clock)  # 1 token / 10 s
-    for _ in range(6):
-        assert bucket.wait_time(1) == 0
-        bucket.consume(1)
-    assert bucket.wait_time(1) == pytest.approx(10)
-    clock.now += 25
-    assert bucket.wait_time(2) == 0  # 2.5 tokens refilled
-    assert bucket.wait_time(1000) == pytest.approx(35)  # capped at capacity: waits for full bucket
+    window = SlidingWindow(10, 60.0, clock)
+    sent: list[float] = []
+    for _ in range(40):  # greedy client: send whenever allowed, for ~4 minutes
+        clock.now += window.wait_time(1)
+        window.add(1)
+        sent.append(clock.now)
+    for start in sent:
+        assert sum(start <= t < start + 60 for t in sent) <= 10
+
+
+def test_sliding_window_wait_time_and_big_amounts() -> None:
+    clock = FakeClock()
+    window = SlidingWindow(100, 60.0, clock)
+    window.add(60)
+    clock.now = 10
+    window.add(30)
+    assert window.wait_time(10) == 0
+    assert window.wait_time(20) == pytest.approx(50)  # the 60 at t=0 expires at t=60
+    assert window.wait_time(500) == pytest.approx(60)  # > limit: waits for an empty window
+    window.correct_latest(30, 5)
+    assert window.used() == 65
 
 
 def test_rate_limiter_waits_for_rpm_then_fails_beyond_max_wait() -> None:
@@ -55,11 +69,20 @@ def test_rate_limiter_waits_for_rpm_then_fails_beyond_max_wait() -> None:
     limiter = RateLimiter(rpm=2, tpm=10_000, clock=clock, sleep=clock.sleep)
     assert limiter.acquire(10, max_wait=0) == 0
     assert limiter.acquire(10, max_wait=0) == 0
-    waited = limiter.acquire(10, max_wait=60)  # third request in the same minute waits ~30 s
-    assert waited == pytest.approx(30)
+    waited = limiter.acquire(10, max_wait=60)  # third request waits for the first to expire
+    assert waited == pytest.approx(60)
+    assert limiter.acquire(10, max_wait=0) == 0  # both t=0 requests have now expired
     with pytest.raises(LLMRateLimitError) as err:
         limiter.acquire(10, max_wait=5)
-    assert err.value.retry_after == pytest.approx(30)
+    assert err.value.retry_after == pytest.approx(60)
+
+
+def test_batch_requests_are_counted_per_item() -> None:
+    clock = FakeClock()
+    limiter = RateLimiter(rpm=100, tpm=10**6, clock=clock, sleep=clock.sleep)
+    assert limiter.acquire(10, max_wait=0, requests=60) == 0
+    with pytest.raises(LLMRateLimitError):
+        limiter.acquire(10, max_wait=0, requests=60)  # 120 > 100 per minute
 
 
 def test_rate_limiter_enforces_tpm_and_reconciles() -> None:
@@ -68,7 +91,7 @@ def test_rate_limiter_enforces_tpm_and_reconciles() -> None:
     limiter.acquire(900, max_wait=0)
     with pytest.raises(LLMRateLimitError):
         limiter.acquire(900, max_wait=0)
-    limiter.reconcile(estimated_tokens=900, actual_tokens=100)  # refund 800
+    limiter.reconcile(estimated_tokens=900, actual_tokens=100)  # correct the estimate
     assert limiter.acquire(900, max_wait=0) == 0
 
 

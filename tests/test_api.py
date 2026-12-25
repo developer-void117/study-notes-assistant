@@ -12,11 +12,13 @@ from fastapi.testclient import TestClient
 from app.api.main import create_app
 from app.config import Settings
 from app.container import Container
+from app.ingestion.indexing import BackgroundIndexer
 from app.ingestion.pipeline import IngestionPipeline
+from app.llm.base import LLMNotConfiguredError, LLMQuotaExhaustedError
 from app.llm.gemini import GeminiClient
 from app.llm.limiter import QuotaGuard, RateLimiter
 from app.rag.service import RAGService
-from tests.fakes import FakeGenAI, FakeRetriever, ranked
+from tests.fakes import FakeGenAI, FakeRetriever, FakeVectorIndex, ranked
 from tests.pdf_utils import make_pdf
 
 API_KEY = "test-app-key-0123456789abcdef"
@@ -41,7 +43,11 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
 
 
 def make_client(
-    tmp_path: Path, fake: FakeGenAI | None = None, chunks: list | None = None, **overrides: object
+    tmp_path: Path,
+    fake: FakeGenAI | None = None,
+    chunks: list | None = None,
+    indexer_target: FakeVectorIndex | None = None,
+    **overrides: object,
 ) -> tuple[TestClient, Container, FakeGenAI]:
     settings = make_settings(tmp_path, **overrides)
     container = Container(settings)
@@ -49,6 +55,13 @@ def make_client(
     words: Callable[[str], int] = lambda text: len(text.split())  # noqa: E731
     container.__dict__["pipeline"] = IngestionPipeline(
         settings, container.registry, indexers=[], token_counter=words
+    )
+    # Background indexing with a fake vector index: no thread ever reaches Gemini.
+    container.__dict__["indexer"] = BackgroundIndexer(
+        indexer_target or FakeVectorIndex(), container.registry, container.embed_counter
+    )
+    container.__dict__["background_pipeline"] = IngestionPipeline(
+        settings, container.registry, token_counter=words, background=container.indexer
     )
     guard = QuotaGuard(RateLimiter(1000, 10**7), container.usage_counter, max_wait=0)
     container.__dict__["rag"] = RAGService(
@@ -294,45 +307,44 @@ def test_usage_reports_counts_and_reset_time(tmp_path: Path) -> None:
     assert usage["embed_requests_remaining"] == usage["embed_requests_limit"]
 
 
-class _QuotaIndexer:
-    def add_chunks(self, chunks: object) -> None:
-        from app.llm.base import LLMQuotaExhaustedError
-
-        raise LLMQuotaExhaustedError("Daily limit reached (embeddings), resets at 1:30 PM IST")
-
-
-class _NoKeyIndexer:
-    def add_chunks(self, chunks: object) -> None:
-        from app.llm.base import LLMNotConfiguredError
-
-        raise LLMNotConfiguredError("GEMINI_API_KEY is not set")
-
-
 @pytest.mark.parametrize(
-    ("indexer", "status", "text"),
+    ("error", "state", "text"),
     [
-        (_QuotaIndexer(), 429, "Daily limit reached (embeddings)"),
-        (_NoKeyIndexer(), 503, "not configured"),
+        (
+            LLMQuotaExhaustedError("Daily limit reached (embeddings)"),
+            "paused",
+            "Daily embedding limit reached",
+        ),
+        (LLMNotConfiguredError("GEMINI_API_KEY is not set"), "failed", "not configured"),
     ],
 )
-def test_ingest_embedding_errors_are_clean(
-    tmp_path: Path, indexer: object, status: int, text: str
+def test_upload_is_instant_and_embedding_errors_show_in_progress(
+    tmp_path: Path, error: Exception, state: str, text: str
 ) -> None:
-    client, container, _ = make_client(tmp_path)
-    words: Callable[[str], int] = lambda t: len(t.split())  # noqa: E731
-    container.__dict__["pipeline"] = IngestionPipeline(
-        container.settings, container.registry, indexers=[indexer], token_counter=words
-    )
+    target = FakeVectorIndex(fail_with=error)
+    client, container, _ = make_client(tmp_path, indexer_target=target)
     pdf = make_pdf(["Paging divides memory into frames of equal size for processes."])
     response = client.post(
         "/ingest", files={"file": ("notes.pdf", pdf, "application/pdf")}, headers=HEADERS
     )
-    assert response.status_code == status
-    assert text in response.json()["detail"]
-    if status == 429:
-        assert int(response.headers["Retry-After"]) > 0
-    assert container.registry.list_documents() == []  # nothing half-ingested
-    assert "GEMINI_API_KEY" not in response.text  # no internals leaked
+    assert response.status_code == 200
+    assert response.json()["status"] == "ingested" and response.json()["indexing"] is True
+    assert len(container.registry.list_documents()) == 1  # keyword-searchable right away
+    assert container.indexer.wait_idle(5)
+    job = client.get("/indexing", headers=HEADERS).json()["jobs"][0]
+    assert job["state"] == state and text in job["message"]
+    assert "GEMINI_API_KEY" not in json.dumps(job)  # no internals leaked
+
+
+def test_indexing_progress_requires_auth_and_reports_done(tmp_path: Path) -> None:
+    client, container, _ = make_client(tmp_path)
+    assert client.get("/indexing").status_code == 401
+    pdf = make_pdf(["Semaphores and monitors synchronise concurrent processes safely."])
+    client.post("/ingest", files={"file": ("n.pdf", pdf, "application/pdf")}, headers=HEADERS)
+    assert container.indexer.wait_idle(5)
+    body = client.get("/indexing", headers=HEADERS).json()
+    assert body["busy"] is False and body["jobs"][0]["state"] == "done"
+    assert body["jobs"][0]["percent"] == 100
 
 
 def test_cors_allows_only_streamlit_origin(client: TestClient) -> None:

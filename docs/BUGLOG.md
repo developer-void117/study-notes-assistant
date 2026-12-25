@@ -27,6 +27,64 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-022: LocalBackend test expected a stream event type that does not exist
+- Date: 2026-12-25
+- Stage: tests
+- Symptom: the first run of `tests/test_local_backend.py` failed on the happy-path ask test.
+- Error: `AssertionError: assert ('token' in ['sources', 'delta', 'done'])`
+- Root cause: the test was written from memory; the RAG stream emits `sources`, then
+  `delta` events, then `done`. The code was right, the expectation was wrong.
+- Fix: the test now asserts the real sequence and the cited page
+  (`tests/test_local_backend.py`).
+- Regression test: tests/test_local_backend.py::test_ask_streams_answer_with_sources
+- Lesson: check event names against `app/rag/service.py` (or an existing API test)
+  instead of recalling them.
+
+## BUG-021: API tests could reach the real Gemini API through the new background indexer
+- Date: 2026-12-25
+- Stage: tests
+- Symptom: after `/ingest` switched to background indexing, two API tests failed (expected:
+  errors moved from the upload response to the job status). Reading why showed a worse
+  problem: the tests replaced `container.pipeline` but the API now used
+  `container.background_pipeline`, whose worker thread would build a real `genai.Client`
+  with the fake test key and try to embed over the network.
+- Error: `assert 200 == 503` (test_ingest_embedding_errors_are_clean)
+- Root cause: test doubles were injected per attribute; a new code path silently bypassed
+  them, and nothing prevented a test from creating a real SDK client.
+- Fix: `tests/conftest.py` autouse fixture makes `google.genai.Client()` raise in every test;
+  `tests/test_api.py` injects a fake `BackgroundIndexer` target; new tests cover progress,
+  pauses and failures via `GET /indexing`. Found before commit, so no real request was made
+  from CI.
+- Regression test: `tests/conftest.py::_no_real_gemini` (applies to the whole suite).
+- Lesson: "tests never call the real API" needs an enforced guard, not just discipline.
+
+## BUG-020: Embedding quota was counted per batch, and the token bucket allowed 2x bursts
+- Date: 2026-12-25
+- Stage: LLM
+- Symptom: ingesting a 150-page PDF took 3 min 52 s and hit a 429 although the local
+  limiter thought it was at 6 of 80 requests per minute; the daily embedding counter
+  showed 151 used where Google had counted far more.
+- Error: `429 ... quotaId: EmbedContentRequestsPerMinutePerUserPerProjectPerModel-FreeTier,
+  quotaValue: 100` after two 60-text batches; a 53k-token batch gave
+  `EmbedContentTokensPerMinutePerProjectPerModel-FreeTier, quotaValue: 30000`.
+- Root cause: (1) Google counts **every text in a batch** as one request (RPM and, by the
+  same logic, RPD), but the guard charged one per batch. (2) A token bucket that starts full
+  admits capacity + one minute of refill, i.e. up to 2x the limit in the first minute,
+  for generation too. (3) The `len/4` token estimate was 20% high (measured 4.83 chars per
+  token), wasting TPM.
+- Fix: `app/llm/limiter.py` replaces the token bucket with an exact sliding window and
+  charges `requests=len(texts)` for embeddings (guard, daily counter, refusing batches larger
+  than what's left); embed defaults set from Google's measured limits (95/min, 28.5k TPM,
+  900/day); estimate `len/4.5`; ~1 chunk per page (1000-token chunks) since the quota is
+  per text; background indexing in slices of 10. Result: 58 chunks/min (from 37), and a PDF
+  is keyword-searchable 0.4 s after upload.
+- Regression test: `tests/test_llm.py::test_sliding_window_never_exceeds_the_limit_in_any_minute`,
+  `tests/test_llm.py::test_batch_requests_are_counted_per_item`,
+  `tests/test_embeddings.py::test_documents_are_batched_normalised_and_tagged`,
+  `tests/test_embeddings.py::test_batch_larger_than_remaining_quota_is_refused`.
+- Lesson: read the quota *dimensions* in the provider's 429 payload before designing a
+  limiter; batch APIs often bill per item.
+
 ## BUG-019: Guessed similarity threshold (0.6) wrongly answered "Not found" after the switch to Gemini embeddings
 - Date: 2026-12-25
 - Stage: retrieval

@@ -71,6 +71,8 @@ class VectorStore:
         # In-memory layer in front of the persistent embedding cache: no SQLite round trip
         # for a question asked again in this process.
         self._query_cache: TTLCache[list[float]] = TTLCache(maxsize=512, ttl_seconds=24 * 3600)
+        # Bumped on every upsert: retrieval results cached before new vectors are stale.
+        self.version = 0
 
     def _drop_legacy_collections(self) -> None:
         existing = {getattr(c, "name", c) for c in self._client.list_collections()}
@@ -107,6 +109,7 @@ class VectorStore:
                 documents=[c.text for c in batch],
                 metadatas=[c.metadata() for c in batch],
             )
+        self.version += 1
         log.info("vectors_upserted", count=len(chunks))
 
     def search(self, query: str, k: int) -> list[tuple[str, float]]:
@@ -140,6 +143,13 @@ class VectorStore:
     def count(self) -> int:
         """Number of stored vectors."""
         return int(self._collection.count())
+
+    def missing_chunk_ids(self, chunk_ids: Sequence[str]) -> set[str]:
+        """The ids among ``chunk_ids`` that have no vector yet."""
+        if not chunk_ids:
+            return set()
+        present = set(self._collection.get(ids=list(chunk_ids), include=[])["ids"])
+        return set(chunk_ids) - present
 
     def sync_from_registry(self, registry: DocumentRegistry) -> int:
         """Embed any chunks present in SQLite but missing from Chroma. Returns how many.

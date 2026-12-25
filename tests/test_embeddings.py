@@ -43,7 +43,7 @@ def make(
 def test_normalize_and_estimate() -> None:
     assert normalize([3.0, 4.0]) == pytest.approx([0.6, 0.8])
     assert normalize([0.0, 0.0]) == [0.0, 0.0]
-    assert estimate_tokens("x" * 40) == 11
+    assert estimate_tokens("x" * 45) == 11
 
 
 def test_documents_are_batched_normalised_and_tagged(
@@ -56,7 +56,7 @@ def test_documents_are_batched_normalised_and_tagged(
     assert all(math.isclose(sum(x * x for x in v), 1.0, rel_tol=1e-6) for v in vectors)
     assert fake.last_embed_config.task_type == "RETRIEVAL_DOCUMENT"
     assert fake.last_embed_config.output_dimensionality == 768
-    assert counter.snapshot().requests_used == 2  # each request counted against the day
+    assert counter.snapshot().requests_used == 3  # Google counts each TEXT (BUG-020)
 
 
 def test_batches_respect_the_tpm_budget(
@@ -64,7 +64,7 @@ def test_batches_respect_the_tpm_budget(
 ) -> None:
     fake = FakeGenAI()
     s = settings.model_copy(update={"gemini_embed_tpm": 1000})  # budget: 900 est. tokens
-    texts = [f"chunk {i} " + "word " * 400 for i in range(3)]  # ~500 est. tokens each
+    texts = [f"chunk {i} " + "word " * 500 for i in range(3)]  # ~556 est. tokens each
     make(s, counter, fake, tmp_path).embed_documents(texts)
     assert [len(b) for b in fake.embed_batches] == [1, 1, 1]
 
@@ -110,6 +110,14 @@ def test_daily_quota_from_google_stops_further_calls(
     with pytest.raises(LLMQuotaExhaustedError):
         embedder.embed_query("another question")
     assert fake.embed_calls == 1  # the second question never reached Google
+
+
+def test_batch_larger_than_remaining_quota_is_refused(settings: Settings, tmp_path: Path) -> None:
+    counter = DailyRequestCounter(tmp_path / "u.sqlite3", 2)
+    fake = FakeGenAI()
+    with pytest.raises(LLMQuotaExhaustedError):
+        make(settings, counter, fake, tmp_path, cache=False).embed_documents(["a1", "b2", "c3"])
+    assert fake.embed_calls == 0 and counter.snapshot().requests_used == 0
 
 
 def test_local_daily_cap_is_enforced(settings: Settings, tmp_path: Path) -> None:

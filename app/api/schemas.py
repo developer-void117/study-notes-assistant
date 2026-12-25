@@ -52,7 +52,7 @@ class SourceOut(BaseModel):
     file: str
     page: int
     chunk_id: str
-    score: float
+    score: float | None
     snippet: str
 
 
@@ -76,6 +76,7 @@ class IngestResponse(BaseModel):
     num_pages: int
     num_chunks: int
     seconds: float
+    indexing: bool = False
 
 
 class DocumentOut(BaseModel):

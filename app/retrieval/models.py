@@ -19,10 +19,11 @@ class Candidate:
 
 @dataclass(frozen=True)
 class RankedChunk:
-    """A chunk selected as context. ``score`` is its cosine similarity to the question."""
+    """A chunk selected as context. ``score`` is its cosine similarity to the question
+    (``None`` while the chunk's vector is still being built)."""
 
     chunk: Chunk
-    score: float
+    score: float | None
     rrf_score: float
     vector_rank: int | None
     bm25_rank: int | None

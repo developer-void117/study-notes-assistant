@@ -17,7 +17,8 @@ def test_defaults_match_free_tier_budget() -> None:
     s = Settings(_env_file=None)
     assert (s.gemini_rpm, s.gemini_rpd, s.gemini_tpm) == (8, 200, 200_000)
     assert s.gemini_max_output_tokens == 800
-    assert (s.chunk_size_tokens, s.chunk_overlap_tokens) == (500, 50)
+    assert (s.chunk_size_tokens, s.chunk_overlap_tokens) == (1000, 100)
+    assert (s.gemini_embed_rpm, s.gemini_embed_tpm, s.gemini_embed_rpd) == (95, 28_500, 900)
     assert s.context_top_k == 5
     assert s.gemini_embedding_model == "gemini-embedding-001"
 

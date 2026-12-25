@@ -1,6 +1,6 @@
 """Quota protection in front of every Gemini call.
 
-- :class:`TokenBucket` / :class:`RateLimiter`: app-wide RPM and TPM smoothing.
+- :class:`SlidingWindow` / :class:`RateLimiter`: app-wide RPM and TPM limits.
 - :class:`DailyRequestCounter`: persistent (SQLite) requests-per-day counter that
   resets at midnight America/Los_Angeles, Google's reset time.
 - :class:`QuotaGuard`: what the Gemini client calls before *every* attempt
@@ -12,6 +12,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,41 +30,62 @@ Sleep = Callable[[float], None]
 
 
 # --------------------------------------------------------------------------- RPM / TPM
-class TokenBucket:
-    """Classic token bucket: ``capacity`` tokens, refilled continuously at ``rate`` per second."""
+class SlidingWindow:
+    """Exact "at most ``limit`` per ``window`` seconds" limiter (sliding log).
 
-    def __init__(self, capacity: float, per_seconds: float, clock: Clock = time.monotonic) -> None:
-        if capacity <= 0 or per_seconds <= 0:
-            raise ValueError("capacity and per_seconds must be positive")
-        self.capacity = float(capacity)
-        self.rate = capacity / per_seconds
-        self._tokens = float(capacity)
+    Google enforces per-minute quotas over a rolling window. A token bucket that starts
+    full lets through its capacity *plus* a minute of refill, i.e. up to 2x the limit in
+    the first minute, which caused 429s (BUG-020). A sliding log never exceeds the limit.
+    """
+
+    def __init__(self, limit: float, window: float = 60.0, clock: Clock = time.monotonic) -> None:
+        if limit <= 0 or window <= 0:
+            raise ValueError("limit and window must be positive")
+        self.limit = float(limit)
+        self.window = float(window)
         self._clock = clock
-        self._updated = clock()
+        self._entries: deque[list[float]] = deque()  # [timestamp, amount]
 
-    def _refill(self) -> None:
-        now = self._clock()
-        self._tokens = min(self.capacity, self._tokens + (now - self._updated) * self.rate)
-        self._updated = now
+    def _purge(self, now: float) -> None:
+        while self._entries and self._entries[0][0] <= now - self.window:
+            self._entries.popleft()
+
+    def used(self) -> float:
+        """Amount used in the current window."""
+        self._purge(self._clock())
+        return sum(e[1] for e in self._entries)
 
     def wait_time(self, amount: float) -> float:
-        """Seconds until ``amount`` tokens are available (0 if available now)."""
-        self._refill()
-        amount = min(
-            amount, self.capacity
-        )  # a request bigger than capacity waits for a full bucket
-        missing = amount - self._tokens
-        return 0.0 if missing <= 0 else missing / self.rate
+        """Seconds until ``amount`` fits in the window (0 if it fits now).
 
-    def consume(self, amount: float) -> None:
-        """Take ``amount`` tokens (callers check :meth:`wait_time` first)."""
-        self._refill()
-        self._tokens -= min(amount, self.capacity)
+        An amount bigger than the whole limit waits for an empty window.
+        """
+        now = self._clock()
+        self._purge(now)
+        amount = min(amount, self.limit)
+        free = self.limit - sum(e[1] for e in self._entries)
+        if amount <= free:
+            return 0.0
+        need = amount - free
+        released = 0.0
+        for stamp, used in self._entries:
+            released += used
+            if released >= need:
+                return max(0.0, stamp + self.window - now)
+        return self.window  # pragma: no cover - unreachable: all entries expire within a window
 
-    def refund(self, amount: float) -> None:
-        """Return tokens (used when an estimate was higher than the real usage)."""
-        self._refill()
-        self._tokens = min(self.capacity, self._tokens + amount)
+    def add(self, amount: float) -> list[float]:
+        """Record ``amount`` now; returns the entry (so it can be corrected later)."""
+        entry = [self._clock(), float(amount)]
+        self._entries.append(entry)
+        return entry
+
+    def correct_latest(self, old_amount: float, new_amount: float) -> None:
+        """Replace the most recent entry of ``old_amount`` (estimate -> real usage)."""
+        for entry in reversed(self._entries):
+            if entry[1] == old_amount:
+                entry[1] = float(new_amount)
+                return
 
 
 class RateLimiter:
@@ -76,13 +98,15 @@ class RateLimiter:
         clock: Clock = time.monotonic,
         sleep: Sleep = time.sleep,
     ) -> None:
-        self.requests = TokenBucket(rpm, 60.0, clock)
-        self.tokens = TokenBucket(tpm, 60.0, clock)
+        self.requests = SlidingWindow(rpm, 60.0, clock)
+        self.tokens = SlidingWindow(tpm, 60.0, clock)
         self._lock = threading.Lock()
         self._sleep = sleep
 
-    def acquire(self, estimated_tokens: int, max_wait: float) -> float:
-        """Block until one request + ``estimated_tokens`` fit; return seconds waited.
+    def acquire(self, estimated_tokens: int, max_wait: float, requests: int = 1) -> float:
+        """Block until ``requests`` + ``estimated_tokens`` fit; return seconds waited.
+
+        ``requests`` > 1 is for batch calls that Google counts per item (embeddings).
 
         Raises:
             LLMRateLimitError: if the wait would exceed ``max_wait``.
@@ -90,10 +114,12 @@ class RateLimiter:
         waited = 0.0
         while True:
             with self._lock:
-                wait = max(self.requests.wait_time(1), self.tokens.wait_time(estimated_tokens))
+                wait = max(
+                    self.requests.wait_time(requests), self.tokens.wait_time(estimated_tokens)
+                )
                 if wait <= 0:
-                    self.requests.consume(1)
-                    self.tokens.consume(estimated_tokens)
+                    self.requests.add(requests)
+                    self.tokens.add(estimated_tokens)
                     if waited:
                         log.info("rate_limiter_waited", seconds=round(waited, 2))
                     return waited
@@ -105,13 +131,9 @@ class RateLimiter:
             waited += wait
 
     def reconcile(self, estimated_tokens: int, actual_tokens: int) -> None:
-        """Correct the TPM bucket once the real token usage is known."""
+        """Correct the TPM window once the real token usage is known."""
         with self._lock:
-            diff = estimated_tokens - actual_tokens
-            if diff > 0:
-                self.tokens.refund(diff)
-            elif diff < 0:
-                self.tokens.consume(-diff)
+            self.tokens.correct_latest(estimated_tokens, actual_tokens)
 
 
 # --------------------------------------------------------------------------- daily counter
@@ -199,19 +221,20 @@ class DailyRequestCounter:
         return f"{self.label}, resets at {self.reset_display()}."
 
     # -- mutations
-    def try_consume(self) -> int:
-        """Atomically count one request; returns the new count.
+    def try_consume(self, n: int = 1) -> int:
+        """Atomically count ``n`` requests; returns the new count.
 
         Raises:
-            LLMQuotaExhaustedError: the daily limit is already reached (nothing is counted).
+            LLMQuotaExhaustedError: fewer than ``n`` requests are left today (nothing counted).
         """
         day = self.today()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")  # serialises concurrent workers
             conn.execute("INSERT OR IGNORE INTO daily_usage (day) VALUES (?)", (day,))
             cur = conn.execute(
-                "UPDATE daily_usage SET requests = requests + 1 WHERE day = ? AND requests < ?",
-                (day, self.limit),
+                "UPDATE daily_usage SET requests = requests + ? "
+                "WHERE day = ? AND requests + ? <= ?",
+                (n, day, n, self.limit),
             )
             if cur.rowcount == 0:
                 conn.execute("ROLLBACK")
@@ -280,18 +303,25 @@ class QuotaGuard:
         self.counter = counter
         self.max_wait = max_wait
 
-    def before_request(self, estimated_tokens: int, max_wait: float | None = None) -> None:
-        """Wait for RPM/TPM room, then count the request against today's quota.
+    def before_request(
+        self, estimated_tokens: int, max_wait: float | None = None, requests: int = 1
+    ) -> None:
+        """Wait for RPM/TPM room, then count the request(s) against today's quota.
 
         ``max_wait`` overrides the guard's default (ingestion may wait longer than a question).
+        ``requests`` is how many requests Google counts for this call (one per text for
+        batch embeddings: BUG-020).
 
         Raises:
             LLMQuotaExhaustedError, LLMRateLimitError
         """
         if self.counter.is_exhausted():  # cheap check first: never wait for a doomed call
             raise LLMQuotaExhaustedError(self.counter.limit_message())
-        self.limiter.acquire(estimated_tokens, self.max_wait if max_wait is None else max_wait)
-        self.counter.try_consume()
+        if self.counter.snapshot().requests_remaining < requests:
+            raise LLMQuotaExhaustedError(self.counter.limit_message())
+        wait = self.max_wait if max_wait is None else max_wait
+        self.limiter.acquire(estimated_tokens, wait, requests=requests)
+        self.counter.try_consume(requests)
 
     def after_response(self, estimated_tokens: int, prompt_tokens: int, output_tokens: int) -> None:
         """Reconcile the token bucket and persist today's token usage."""

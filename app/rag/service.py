@@ -50,7 +50,7 @@ class Source:
     file: str
     page: int
     chunk_id: str
-    score: float
+    score: float | None
     snippet: str
 
 
@@ -74,7 +74,7 @@ def _sources(chunks: list[RankedChunk]) -> list[Source]:
             file=r.chunk.source,
             page=r.chunk.page,
             chunk_id=r.chunk.chunk_id,
-            score=round(r.score, 3),
+            score=round(r.score, 3) if r.score is not None else None,
             snippet=(r.chunk.text[:280] + "...") if len(r.chunk.text) > 280 else r.chunk.text,
         )
         for i, r in enumerate(chunks, start=1)

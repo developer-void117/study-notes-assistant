@@ -22,7 +22,9 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = get_settings()
     configure_logging("WARNING", settings.log_json)
-    rag = Container(settings).rag
+    container = Container(settings)
+    container.sync_vectors()  # heal missing vectors (e.g. after a model change)
+    rag = container.rag
 
     exit_code = 0
     for event in rag.stream_answer(args.question):
@@ -35,7 +37,8 @@ def main(argv: list[str] | None = None) -> int:
             tag = " (cached)" if event["cached"] else ""
             print(f"\n\n[{event['status']}{tag} in {event['seconds']}s]")
             for s in event["sources"]:
-                print(f"  [{s['n']}] {s['file']} p.{s['page']} (similarity {s['score']:.2f})")
+                sim = "n/a" if s["score"] is None else f"{s['score']:.2f}"
+                print(f"  [{s['n']}] {s['file']} p.{s['page']} (similarity {sim})")
     return exit_code
 
 

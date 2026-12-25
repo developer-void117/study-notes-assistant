@@ -184,3 +184,19 @@ class FakeRetriever:
     def search(self, query: str) -> RetrievalResult:
         self.calls += 1
         return self.result
+
+
+class FakeVectorIndex:
+    """Stands in for the vector store inside the background indexer."""
+
+    def __init__(self, fail_with: BaseException | None = None) -> None:
+        self.fail_with = fail_with
+        self.added: list[str] = []
+
+    def add_chunks(self, chunks: Sequence[Chunk]) -> None:
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.added.extend(c.chunk_id for c in chunks)
+
+    def missing_chunk_ids(self, chunk_ids: Sequence[str]) -> set[str]:
+        return set(chunk_ids) - set(self.added)

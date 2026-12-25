@@ -86,9 +86,17 @@ class Settings(BaseSettings):
     gemini_embedding_dim: int = Field(
         default=768, ge=128, le=3072, description="output_dimensionality (vectors normalised)."
     )
-    gemini_embed_rpm: int = Field(default=80, ge=1, description="Embedding requests per minute.")
-    gemini_embed_tpm: int = Field(default=24_000, ge=1000, description="Embedding tokens/minute.")
-    gemini_embed_rpd: int = Field(default=800, ge=1, description="Embedding requests per day.")
+    # Google counts EACH TEXT of a batch as one request (BUG-020). Free-tier limits measured
+    # from Google's own 429 errors on 2026-12-25: 100 texts/minute, 30,000 tokens/minute.
+    # The limiter is an exact sliding window, so 95% is safe; tokens are the binding limit.
+    gemini_embed_rpm: int = Field(default=95, ge=1, description="Embedded texts per minute.")
+    gemini_embed_tpm: int = Field(default=28_500, ge=1000, description="Embedding tokens/minute.")
+    gemini_embed_rpd: int = Field(default=900, ge=1, description="Embedded texts per day.")
+    gemini_embed_reserve: int = Field(
+        default=50,
+        ge=0,
+        description="Daily embedding requests kept for questions: indexing pauses below this.",
+    )
     gemini_embed_batch_size: int = Field(
         default=100, ge=1, le=100, description="Max texts per embedding request."
     )
@@ -99,8 +107,11 @@ class Settings(BaseSettings):
     )
 
     # --- Chunking / retrieval ---
-    chunk_size_tokens: int = Field(default=500, ge=50, le=2000)
-    chunk_overlap_tokens: int = Field(default=50, ge=0)
+    # ~1 chunk per page of notes: Google's embedding quota counts texts, not tokens, so
+    # fewer, larger chunks index a 150-page PDF about twice as fast (and cost half the
+    # daily quota) while every chunk still cites exactly one page.
+    chunk_size_tokens: int = Field(default=1000, ge=50, le=1800)
+    chunk_overlap_tokens: int = Field(default=100, ge=0)
     min_chunk_tokens: int = Field(
         default=5, ge=1, description="Drop tiny fragments (page numbers, stray headers)."
     )
@@ -131,6 +142,13 @@ class Settings(BaseSettings):
     api_base_url: str = "http://localhost:8000"
 
     # --- UI ---
+    app_mode: Literal["api", "embedded"] = Field(
+        default="api",
+        description=(
+            "api: the UI calls the FastAPI backend over HTTP (Docker / VM). embedded: the UI "
+            "runs the RAG pipeline in-process (Streamlit Community Cloud, one process)."
+        ),
+    )
     trust_proxy_headers: bool = Field(
         default=False,
         description="UI behind a reverse proxy (Caddy): read the browser IP from X-Forwarded-For.",

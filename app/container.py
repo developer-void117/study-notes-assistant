@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from app.config import Settings
+from app.ingestion.indexing import BackgroundIndexer
 from app.ingestion.pipeline import IngestionPipeline
 from app.ingestion.registry import DocumentRegistry
 from app.llm.base import LLMClient, LLMError
@@ -42,13 +43,26 @@ class Container:
 
     @cached_property
     def vector_store(self) -> VectorStore:
-        """Persistent Chroma store (self-heals from the registry on first use)."""
-        store = VectorStore(self.settings, embedder_factory=lambda: self.embedder)
+        """Persistent vector store (the embedder is created on first use)."""
+        return VectorStore(self.settings, embedder_factory=lambda: self.embedder)
+
+    def sync_vectors(self) -> int:
+        """Embed any registered chunks without vectors, blocking (CLI). Returns how many."""
         try:
-            store.sync_from_registry(self.registry)
-        except LLMError as exc:  # no key / quota: keep serving; the next start retries
+            return self.vector_store.sync_from_registry(self.registry)
+        except LLMError as exc:  # no key / quota: keyword search still works
             log.warning("vector_store_resync_failed", error_code=exc.code)
-        return store
+            return 0
+
+    @cached_property
+    def indexer(self) -> BackgroundIndexer:
+        """Background embedding worker (API / UI). Starts its thread on first use."""
+        return BackgroundIndexer(
+            self.vector_store,
+            self.registry,
+            self.embed_counter,
+            reserve=self.settings.gemini_embed_reserve,
+        )
 
     # ------------------------------------------------------------------ embeddings
     @cached_property
@@ -95,8 +109,13 @@ class Container:
 
     @cached_property
     def pipeline(self) -> IngestionPipeline:
-        """Ingestion pipeline that indexes into the vector store."""
+        """Synchronous ingestion (CLI, eval): returns once the vectors are built."""
         return IngestionPipeline(self.settings, self.registry, indexers=[self.vector_store])
+
+    @cached_property
+    def background_pipeline(self) -> IngestionPipeline:
+        """Ingestion for the API / UI: keyword-searchable at once, vectors in the background."""
+        return IngestionPipeline(self.settings, self.registry, background=self.indexer)
 
     # ------------------------------------------------------------------ LLM / RAG
     @cached_property
@@ -119,6 +138,30 @@ class Container:
     def answer_cache(self) -> AnswerCache:
         """Persistent answer cache."""
         return AnswerCache(self.settings.sqlite_path, self.settings.answer_cache_ttl_seconds)
+
+    def usage_payload(self) -> dict[str, object]:
+        """Today's usage for GET /usage and the UI sidebar (same shape in both modes)."""
+        s = self.settings
+        snap = self.usage_counter.snapshot()
+        embed = self.embed_counter.snapshot()
+        return {
+            "model": s.gemini_model,
+            "day": snap.day,
+            "requests_used": snap.requests_used,
+            "requests_limit": snap.requests_limit,
+            "requests_remaining": snap.requests_remaining,
+            "cache_hits": snap.cache_hits,
+            "prompt_tokens": snap.prompt_tokens,
+            "output_tokens": snap.output_tokens,
+            "reset_at_utc": snap.reset_at_utc.isoformat(),
+            "reset_at_display": snap.reset_at_display,
+            "rpm_limit": s.gemini_rpm,
+            "tpm_limit": s.gemini_tpm,
+            "embedding_model": s.gemini_embedding_model,
+            "embed_requests_used": embed.requests_used,
+            "embed_requests_limit": embed.requests_limit,
+            "embed_requests_remaining": embed.requests_remaining,
+        }
 
     def make_llm(self) -> LLMClient:
         """Create the Gemini client (raises LLMNotConfiguredError without a key)."""

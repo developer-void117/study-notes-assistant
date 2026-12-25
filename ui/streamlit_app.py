@@ -2,7 +2,9 @@
 
 Run:  streamlit run ui/streamlit_app.py
 
-- Talks only to the API (X-API-Key added server-side; never sent to the browser).
+- API mode: talks only to the FastAPI backend (X-API-Key added server-side, never sent to
+  the browser). Embedded mode (APP_MODE=embedded, for Streamlit Community Cloud): runs the
+  same pipeline in-process through ``ui.local_backend.LocalBackend``.
 - Streams answers, shows expandable sources (file + page), usage in the sidebar.
 - Responsive: works from small phones to wide desktop screens.
 - Optional password gate (UI_PASSWORD) for public deployments.
@@ -16,7 +18,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
@@ -26,6 +28,9 @@ if str(ROOT) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from ui.api_client import ApiClient, ApiError  # noqa: E402
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ui.local_backend import LocalBackend
 
 settings = get_settings()
 
@@ -81,9 +86,13 @@ img, video, iframe { max-width: 100%; height: auto; }
 
 
 # --------------------------------------------------------------------------- caching
-@st.cache_resource(show_spinner=False)
-def get_client() -> ApiClient:
-    """One pooled HTTP client per UI process (keep-alive connections are reused)."""
+@st.cache_resource(show_spinner="Starting up...")
+def get_client() -> ApiClient | LocalBackend:
+    """One backend per process: a pooled HTTP client (API mode) or the in-process pipeline."""
+    if settings.app_mode == "embedded":
+        from ui.local_backend import LocalBackend
+
+        return LocalBackend(settings)
     key = settings.app_api_key.get_secret_value() if settings.app_api_key else ""
     return ApiClient(settings.api_base_url, key, timeout=settings.ui_request_timeout_seconds)
 
@@ -193,16 +202,23 @@ def sidebar() -> None:
                 for f in files:
                     try:
                         result = client.ingest(f.name, f.getvalue(), end_user_ip())
-                        verb = "already added" if result["status"] == "skipped" else "added"
-                        st.write(f"✅ {result['filename']}: {verb} ({result['num_chunks']} chunks)")
+                        if result["status"] == "skipped":
+                            st.write(f"✅ {result['filename']}: already in your notes")
+                        else:
+                            st.write(
+                                f"✅ {result['filename']}: {result['num_pages']} pages, "
+                                "searchable now"
+                            )
                         ok += 1
                     except ApiError as err:
                         st.write(f"❌ {f.name}: {err}")
                 status.update(
-                    label=f"Done: {ok}/{len(files)} file(s) processed",
+                    label=f"Done: {ok}/{len(files)} file(s) added",
                     state="complete" if ok == len(files) else "error",
                 )
             cached_documents.clear()
+
+        indexing_panel()
 
         try:
             docs = cached_documents()
@@ -239,6 +255,48 @@ def sidebar() -> None:
         if st.session_state.get("messages") and st.button("Clear chat", use_container_width=True):
             st.session_state.messages = []
             st.rerun()
+
+
+def _job_line(job: dict[str, Any]) -> None:
+    name = str(job["filename"])
+    if job["state"] in ("queued", "indexing"):
+        st.progress(
+            int(job["percent"]) / 100,
+            text=f"🔎 {name}: building full search… {job['percent']}%",
+        )
+    elif job["state"] == "paused":
+        st.info(f"⏸️ {name}: {job['message']}", icon=None)
+    elif job["state"] == "failed":
+        st.warning(f"{name}: {job['message']}")
+
+
+@st.fragment(run_every=2)
+def _live_progress() -> None:
+    """Re-runs every 2 s (only this fragment) while vectors are being built."""
+    try:
+        status = get_client().indexing()
+    except ApiError:
+        return
+    for job in status["jobs"]:
+        _job_line(job)
+    running = [j for j in status["jobs"] if j["state"] in ("queued", "indexing")]
+    if not running:
+        st.rerun()  # finished (or paused): one full rerun stops the polling
+
+
+def indexing_panel() -> None:
+    """Progress of background indexing. Polls only while a job is actually running."""
+    try:
+        status = get_client().indexing()
+    except ApiError:
+        return
+    if any(j["state"] in ("queued", "indexing") for j in status["jobs"]):
+        st.caption("Keyword search already works; meaning-based search is being built.")
+        _live_progress()
+    else:
+        for job in status["jobs"]:
+            if job["state"] in ("paused", "failed"):
+                _job_line(job)
 
 
 def answer_stream(question: str, meta: dict[str, Any]) -> Iterator[str]:
@@ -305,7 +363,7 @@ def main() -> None:
     st.title("📚 Study Notes Assistant")
     st.caption("Ask about your uploaded course notes. Answers cite the file and page.")
 
-    if not api_is_up():
+    if settings.app_mode == "api" and not api_is_up():
         st.error(
             f"The API at {settings.api_base_url} is not reachable. "
             "Start it with `make api` (or see the README)."

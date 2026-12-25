@@ -112,6 +112,10 @@ class ApiClient:
         """GET /documents."""
         return self._request("GET", "/documents").json()
 
+    def indexing(self) -> dict[str, Any]:
+        """GET /indexing: background vector-indexing progress."""
+        return self._request("GET", "/indexing").json()
+
     def ingest(self, filename: str, data: bytes, end_user_ip: str | None = None) -> dict[str, Any]:
         """POST /ingest with one PDF."""
         return self._request(

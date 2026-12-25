@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     configure_logging(settings.log_level, settings.log_json)
     container = Container(settings)
+    container.sync_vectors()  # heal missing vectors (e.g. after a model change)
 
     started = time.perf_counter()
     result = container.retriever.search(args.question)
@@ -33,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{verdict} (similarity threshold {threshold}) in {elapsed:.2f}s\n")
     for i, r in enumerate(result.chunks, start=1):
         print(
-            f"{i}. similarity={r.score:.3f} rrf={r.rrf_score:.4f} "
+            f"{i}. similarity={'n/a' if r.score is None else f'{r.score:.3f}'} "
+            f"rrf={r.rrf_score:.4f} "
             f"vec#{r.vector_rank} bm25#{r.bm25_rank}  {r.chunk.source} p.{r.chunk.page}"
         )
         print(f"   {r.chunk.text[:160]}...")

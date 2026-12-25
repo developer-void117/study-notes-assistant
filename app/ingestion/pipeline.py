@@ -3,9 +3,13 @@
 Order matters:
 1. Cheap validation (extension, size, magic bytes, encryption, page count).
 2. SHA-256 check *before* text extraction, so unchanged files cost almost nothing.
-3. Indexers (vector store in stage 2) run before the registry insert, so a
-   document is only marked "ingested" once it is actually searchable. Chunk ids
-   are deterministic, so a retry after a partial failure simply upserts.
+3. Two indexing modes:
+   - **background** (API / UI): register first, so keyword search works within
+     seconds, then a :class:`~app.ingestion.indexing.BackgroundIndexer` embeds the
+     chunks through Gemini with progress (quota bound: ~100 chunks/minute).
+   - **synchronous** (CLI, eval, tests): indexers run *before* the registry insert,
+     so a document is only "ingested" once it is fully searchable.
+   Chunk ids are deterministic, so a retry after a partial failure simply upserts.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from typing import Literal, Protocol
 
 from app.config import Settings
 from app.ingestion.chunker import Chunk, TokenCounter, chunk_document, get_token_counter, summarize
+from app.ingestion.indexing import BackgroundIndexer
 from app.ingestion.loader import (
     LoadedPDF,
     NoExtractableTextError,
@@ -56,6 +61,7 @@ class IngestResult:
     num_pages: int
     num_chunks: int
     seconds: float = 0.0
+    indexing: bool = False  # True while vectors are still being built in the background
 
 
 class IngestionPipeline:
@@ -67,11 +73,13 @@ class IngestionPipeline:
         registry: DocumentRegistry | None = None,
         indexers: Sequence[ChunkIndexer] = (),
         token_counter: TokenCounter | None = None,
+        background: BackgroundIndexer | None = None,
     ) -> None:
         self.settings = settings
         settings.ensure_dirs()
         self.registry = registry or DocumentRegistry(settings.sqlite_path)
         self.indexers = list(indexers)
+        self.background = background
         self._token_counter = token_counter
 
     @property
@@ -116,8 +124,9 @@ class IngestionPipeline:
         stored_path = s.upload_dir / stored_name
         stored_path.write_bytes(data)
         try:
-            for indexer in self.indexers:
-                indexer.add_chunks(chunks)
+            if self.background is None:
+                for indexer in self.indexers:
+                    indexer.add_chunks(chunks)
             record = DocumentRecord(
                 doc_id=doc_id,
                 filename=safe_name,
@@ -148,7 +157,17 @@ class IngestionPipeline:
             seconds=seconds,
             **summarize(chunks),
         )
-        return IngestResult(doc_id, safe_name, "ingested", pdf.num_pages, len(chunks), seconds)
+        if self.background is not None:
+            self.background.submit(doc_id, safe_name, chunks)
+        return IngestResult(
+            doc_id,
+            safe_name,
+            "ingested",
+            pdf.num_pages,
+            len(chunks),
+            seconds,
+            indexing=self.background is not None,
+        )
 
     def ingest_path(self, path: Path) -> IngestResult:
         """Ingest a PDF from disk (CLI / eval)."""

@@ -56,6 +56,8 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Re-queue chunks that never got vectors (restart, model change) in the background.
+        await run_in_threadpool(_resume_indexing, container)
         log.info(
             "api_started",
             version=VERSION,
@@ -75,7 +77,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     app.state.settings = settings
     app.state.container = container
     app.state.limiter = limiter
-    app.state.ingest_lock = asyncio.Lock()  # one ingest at a time: shares the embed quota
+    app.state.ingest_lock = asyncio.Lock()  # one PDF parse at a time (CPU, memory)
 
     # Middleware order: the last added runs first (outermost).
     app.middleware("http")(security_headers_middleware)
@@ -111,8 +113,15 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             raise FileTooLargeError(f"File is larger than {settings.max_upload_mb} MB.")
         filename = file.filename or "document.pdf"
         async with request.app.state.ingest_lock:
-            result = await run_in_threadpool(container.pipeline.ingest_bytes, data, filename)
+            result = await run_in_threadpool(
+                container.background_pipeline.ingest_bytes, data, filename
+            )
         return IngestResponse(**result.__dict__)
+
+    @app.get("/indexing", dependencies=auth, tags=["notes"])
+    async def indexing() -> dict[str, Any]:
+        """Background vector-indexing progress (keyword search works meanwhile)."""
+        return {"busy": container.indexer.busy(), "jobs": container.indexer.status()}
 
     @app.post("/ask", dependencies=auth, tags=["notes"], response_model=None)
     @limiter.limit(lambda: settings.ask_rate_limit)
@@ -145,26 +154,8 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     @app.get("/usage", response_model=UsageResponse, dependencies=auth, tags=["meta"])
     async def usage() -> UsageResponse:
         """Today's Gemini usage, cache hits and the reset time (IST)."""
-        snap = await run_in_threadpool(container.usage_counter.snapshot)
-        embed = await run_in_threadpool(container.embed_counter.snapshot)
-        return UsageResponse(
-            model=settings.gemini_model,
-            day=snap.day,
-            requests_used=snap.requests_used,
-            requests_limit=snap.requests_limit,
-            requests_remaining=snap.requests_remaining,
-            cache_hits=snap.cache_hits,
-            prompt_tokens=snap.prompt_tokens,
-            output_tokens=snap.output_tokens,
-            reset_at_utc=snap.reset_at_utc.isoformat(),
-            reset_at_display=snap.reset_at_display,
-            rpm_limit=settings.gemini_rpm,
-            tpm_limit=settings.gemini_tpm,
-            embedding_model=settings.gemini_embedding_model,
-            embed_requests_used=embed.requests_used,
-            embed_requests_limit=embed.requests_limit,
-            embed_requests_remaining=embed.requests_remaining,
-        )
+        payload = await run_in_threadpool(container.usage_payload)
+        return UsageResponse(**payload)  # type: ignore[arg-type]
 
     @app.get("/documents", response_model=list[DocumentOut], dependencies=auth, tags=["notes"])
     async def documents() -> list[DocumentOut]:
@@ -185,6 +176,13 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
 
 # --------------------------------------------------------------------------- helpers
+def _resume_indexing(container: Container) -> None:
+    try:
+        container.indexer.resume_missing()
+    except Exception as exc:  # never block start-up on this
+        log.warning("index_resume_failed", error=type(exc).__name__)
+
+
 def _retry_after(container: Container, code: str | None, retry_after: float | None) -> int:
     if code == "daily_limit":
         from datetime import UTC, datetime

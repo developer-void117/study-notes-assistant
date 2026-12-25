@@ -5,8 +5,9 @@ their own :class:`QuotaGuard` (RPM/TPM token buckets + a daily counter in a sepa
 SQLite file). Every request goes through the same 429 / backoff policy as generation.
 
 Cost control:
-- Many chunks per request (up to ``GEMINI_EMBED_BATCH_SIZE``, and never more estimated
-  tokens than fit in the TPM bucket), so a 300-page PDF is a handful of requests.
+- Many chunks per HTTP call (up to ``GEMINI_EMBED_BATCH_SIZE``, at most 100). Note that
+  Google counts every text in a batch as one request against RPM/RPD (BUG-020), so the
+  quota guard is charged per text; batching only saves round trips.
 - :class:`EmbeddingCache` (SQLite) keyed by model + dimension + task + text hash: re-indexing,
   a rebuilt vector store and repeated questions never pay twice.
 """
@@ -37,8 +38,12 @@ PLACEHOLDER_EMBEDDING_MODELS = {""}
 
 
 def estimate_tokens(text: str) -> int:
-    """Rough token estimate for quota accounting (~4 characters per token)."""
-    return len(text) // 4 + 1
+    """Token estimate for quota accounting.
+
+    Google's tokenizer averaged 4.83 characters per token on English notes; 4.5 keeps a
+    ~7% safety margin while not wasting a fifth of the TPM quota like ``len / 4`` did.
+    """
+    return int(len(text) / 4.5) + 1
 
 
 def normalize(vector: Sequence[float]) -> list[float]:
@@ -184,14 +189,15 @@ class GeminiEmbedder(GeminiBase):
         return [vectors[k] for k in keys]
 
     def _batches(self, items: list[tuple[str, str]]) -> Iterator[list[tuple[str, str]]]:
-        """Split into requests of at most ``batch_size`` texts and ~90% of the TPM bucket."""
+        """Split into requests of at most ``batch_size`` texts (and RPM) and ~90% of the TPM."""
         s = self.settings
         token_budget = max(1, int(s.gemini_embed_tpm * 0.9))
+        max_texts = max(1, min(s.gemini_embed_batch_size, s.gemini_embed_rpm))
         batch: list[tuple[str, str]] = []
         used = 0
         for item in items:
             n = estimate_tokens(item[1])
-            if batch and (len(batch) >= s.gemini_embed_batch_size or used + n > token_budget):
+            if batch and (len(batch) >= max_texts or used + n > token_budget):
                 yield batch
                 batch, used = [], 0
             batch.append(item)
@@ -205,7 +211,8 @@ class GeminiEmbedder(GeminiBase):
         estimate = sum(estimate_tokens(t) for t in texts)
         config = types.EmbedContentConfig(task_type=task, output_dimensionality=self.dim)
         for attempt in range(self.max_retries + 1):
-            self.guard.before_request(estimate, max_wait=max_wait)
+            # Google counts EVERY text of a batch as one request (BUG-020).
+            self.guard.before_request(estimate, max_wait=max_wait, requests=len(texts))
             started = time.perf_counter()
             try:
                 response = self._client.models.embed_content(

@@ -25,11 +25,19 @@ class RetrievalResult:
     """Final retrieval output for one question."""
 
     chunks: list[RankedChunk]
-    top_score: float | None  # best cosine similarity; None when nothing was retrieved
+    top_score: float | None  # best known cosine similarity; None when none is known
+    unscored: bool = False  # some chunks have no vector yet (still being indexed)
 
     def passes(self, threshold: float) -> bool:
-        """True if the best chunk is relevant enough to answer from."""
-        return self.top_score is not None and self.top_score >= threshold
+        """True if the best chunk is relevant enough to answer from.
+
+        While a document is still being embedded, its chunks (found by keyword search)
+        have no similarity yet; they are let through and the prompt's own "Not found"
+        rule decides, rather than refusing questions about a file just uploaded.
+        """
+        if self.top_score is not None and self.top_score >= threshold:
+            return True
+        return self.unscored and bool(self.chunks)
 
 
 class Retriever:
@@ -53,7 +61,11 @@ class Retriever:
 
     def search(self, query: str) -> RetrievalResult:
         """Return the top chunks for ``query``."""
-        key = (normalize_query(query), self.hybrid.registry.generation())
+        key = (
+            normalize_query(query),
+            self.hybrid.registry.generation(),
+            getattr(self.vector_store, "version", 0),
+        )
         cached = self.cache.get(key)
         if cached is not None:
             log.info("retrieval_cache_hit")
@@ -64,11 +76,14 @@ class Retriever:
         sims = self.vector_store.similarities(query, [c.chunk.chunk_id for c in top])
         ranked = [
             RankedChunk(
-                c.chunk, sims.get(c.chunk.chunk_id, 0.0), c.rrf_score, c.vector_rank, c.bm25_rank
+                c.chunk, sims.get(c.chunk.chunk_id), c.rrf_score, c.vector_rank, c.bm25_rank
             )
             for c in top
         ]
-        result = RetrievalResult(ranked, max((r.score for r in ranked), default=None))
+        known = [r.score for r in ranked if r.score is not None]
+        result = RetrievalResult(
+            ranked, max(known, default=None), unscored=len(known) < len(ranked)
+        )
         self.cache.set(key, result)
         log.info(
             "retrieval_done",
