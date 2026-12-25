@@ -53,7 +53,8 @@ make test        # pytest
 make audit       # pip-audit + bandit
 
 python -m app.ingestion <pdfs or folders> [--list] [--show-chunks N]   # ingest via CLI
-python scripts/make_sample_pdf.py                                      # sample notes PDF
+python -m app.retrieval "question"                                     # search via CLI
+python scripts/make_sample_pdf.py                                      # sample PDFs from eval/corpus
 ```
 
 Windows without `make`: see the equivalent commands in the `Makefile`

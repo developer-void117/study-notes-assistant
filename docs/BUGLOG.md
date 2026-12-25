@@ -27,6 +27,66 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-008: bandit B608 on the chunk-id lookup query
+- Date: 2026-12-25
+- Stage: security
+- Symptom: `bandit` failed (exit 1) on the new `DocumentRegistry.get_chunks`.
+- Error: `B608:hardcoded_sql_expressions ... app\ingestion\registry.py:152`
+- Root cause: the query was built with an f-string to create `IN (?, ?, ...)`. Only `?`
+  placeholders were interpolated, so it was not injectable, but the pattern is fragile
+  (one careless edit away from a real injection) and would fail CI.
+- Fix: `app/ingestion/registry.py` binds the whole id list as one JSON parameter:
+  `WHERE chunk_id IN (SELECT value FROM json_each(?))`. No SQL text is built from data.
+- Regression test: `tests/test_retrieval.py::test_hybrid_fuses_and_attaches_chunks`
+  (exercises the lookup); bandit runs in CI.
+- Lesson: prefer designs that remove the scanner finding over `# nosec` suppressions.
+
+## BUG-007: BM25 index swap was not atomic (race between rebuild and search)
+- Date: 2026-12-25
+- Stage: retrieval
+- Symptom: found in code review while fixing BUG-005, not yet observed at runtime. A search
+  running during a rebuild could pair the new chunk-id list with the old BM25 index.
+- Error: would surface as `ValueError: zip() argument 2 is shorter than argument 1`
+  (from `zip(..., strict=True)`) or as wrong ids for scores.
+- Root cause: `_ids` and `_bm25` were assigned in two statements; the lock protected
+  rebuilds from each other but readers did not take it.
+- Fix: `app/retrieval/bm25.py` stores `(ids, index)` as one tuple `_snapshot` that is
+  replaced in a single assignment; `search()` reads the snapshot once.
+- Regression test: none, because a deterministic test of this race needs thread
+  interleaving control; the single-assignment design removes the window instead.
+- Lesson: for read-mostly caches, publish an immutable snapshot rather than mutating
+  several fields.
+
+## BUG-006: Wrong expected winner in the RRF unit test
+- Date: 2026-12-25
+- Stage: tests
+- Symptom: `test_rrf_rewards_documents_ranked_well_in_both_lists` failed: expected `b` first.
+- Error: `AssertionError: assert 'c' == 'b'`
+- Root cause: arithmetic mistake in the test data. For lists `[a,b,c]` and `[c,b,d]`,
+  `c` scores 1/61 + 1/63 = 0.032266, which beats `b` at 2/62 = 0.032258. The fusion code
+  was correct.
+- Fix: `tests/test_retrieval.py` uses `[a,b,c]` and `[d,b,e]`, where `b` clearly wins.
+- Regression test: `tests/test_retrieval.py::test_rrf_rewards_documents_ranked_well_in_both_lists`
+- Lesson: compute expected scores for ranking tests explicitly (or with `pytest.approx`
+  on the exact formula) instead of eyeballing near-ties.
+
+## BUG-005: BM25 dropped words that appear in half or more of the chunks
+- Date: 2026-12-25
+- Stage: retrieval
+- Symptom: with a 2-chunk corpus, searching "banker" returned nothing although one chunk
+  contained it.
+- Error: `IndexError: list index out of range` (empty BM25 result) in
+  `test_bm25_rebuilds_only_when_generation_changes`
+- Root cause: `rank_bm25.BM25Okapi` uses the Okapi IDF `log((N-n+0.5)/(n+0.5))`, which is
+  0 for n = N/2 and negative above it (floored to `eps * avg_idf`). Results with score 0
+  are filtered out, so in a small corpus (a few short PDFs) common topic words lost all
+  keyword-search signal.
+- Fix: `app/retrieval/bm25.py` adds `LuceneBM25`, overriding `_calc_idf` with Lucene's
+  always-positive `log(1 + (N-n+0.5)/(n+0.5))`.
+- Regression test: `tests/test_retrieval.py::test_bm25_scores_terms_present_in_half_the_corpus`
+- Lesson: check library formulas against edge cases that matter for *your* data size;
+  textbook BM25 assumes a large corpus.
+
 ## BUG-004: Hugging Face models downloaded without a pinned revision
 - Date: 2026-12-25
 - Stage: security

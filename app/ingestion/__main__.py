@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 
 from app.config import get_settings
+from app.container import Container
 from app.ingestion.loader import IngestionError
-from app.ingestion.pipeline import IngestionPipeline
 from app.logging_config import configure_logging
 
 
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = get_settings()
     configure_logging(settings.log_level, settings.log_json)
-    pipeline = IngestionPipeline(settings)
+    pipeline = Container(settings).pipeline  # indexes into Chroma too
 
     failures = 0
     for path in _collect(args.paths):

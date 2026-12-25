@@ -8,6 +8,7 @@ SQLite is the source of truth for *what* has been ingested:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -36,6 +37,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     token_count  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+-- Bumped on every successful ingest; caches (BM25, retrieval) compare it to invalidate.
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+INSERT OR IGNORE INTO meta VALUES ('generation', 0);
 """
 
 
@@ -116,6 +120,7 @@ class DocumentRegistry:
                         for c in chunks
                     ],
                 )
+                conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'")
         except sqlite3.IntegrityError as exc:
             raise DuplicateDocumentError(record.doc_id) from exc
 
@@ -137,6 +142,28 @@ class DocumentRegistry:
             rows = conn.execute(query, params).fetchall()
         for row in rows:
             yield Chunk(**dict(row))
+
+    def get_chunks(self, chunk_ids: Sequence[str]) -> dict[str, Chunk]:
+        """Look up chunks by id; unknown ids are silently absent from the result.
+
+        The id list is bound as ONE JSON parameter (``json_each``), so no SQL text is
+        ever built from data (BUG-008).
+        """
+        if not chunk_ids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chunks WHERE chunk_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(chunk_ids)),),
+            ).fetchall()
+        return {row["chunk_id"]: Chunk(**dict(row)) for row in rows}
+
+    def generation(self) -> int:
+        """Index generation: changes whenever documents are added (cache invalidation key)."""
+        with self._connect() as conn:
+            return int(
+                conn.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()[0]
+            )
 
     def count_chunks(self) -> int:
         """Total number of stored chunks."""

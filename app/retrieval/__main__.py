@@ -1,0 +1,43 @@
+"""Command-line retrieval, for testing stage 2 without the LLM.
+
+Usage:
+    python -m app.retrieval "What is a context switch?"
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+
+from app.config import get_settings
+from app.container import Container
+from app.logging_config import configure_logging
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the reranked chunks for a question."""
+    parser = argparse.ArgumentParser(prog="python -m app.retrieval", description=__doc__)
+    parser.add_argument("question")
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.log_json)
+    container = Container(settings)
+
+    started = time.perf_counter()
+    result = container.retriever.search(args.question)
+    elapsed = time.perf_counter() - started
+
+    verdict = "ANSWERABLE" if result.passes(settings.rerank_score_threshold) else "NOT FOUND"
+    print(f"\n{verdict} (threshold {settings.rerank_score_threshold}) in {elapsed:.2f}s\n")
+    for i, r in enumerate(result.chunks, start=1):
+        print(
+            f"{i}. score={r.score:+.2f} rrf={r.rrf_score:.4f} "
+            f"vec#{r.vector_rank} bm25#{r.bm25_rank}  {r.chunk.source} p.{r.chunk.page}"
+        )
+        print(f"   {r.chunk.text[:160]}...")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
