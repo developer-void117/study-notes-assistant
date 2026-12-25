@@ -175,7 +175,7 @@ img, video, iframe { max-width: 100%; height: auto; }
 @media (max-width: 640px) {
   /* Keep the top padding: Streamlit's header is fixed and would cover the title (BUG-009). */
   [data-testid="stMainBlockContainer"] { padding: 4.25rem 0.75rem 1rem 0.75rem; }
-  .sna-hero h1 { font-size: 1.3rem; } .sna-hero img { width: 40px; height: 40px; }
+  .sna-hero h1 { font-size: 1.3rem; } .sna-hero img { display: none; }  /* logo is in the top bar */
   .sna-hero p { font-size: .86rem; }
   [data-testid="stChatMessage"] { padding: 0.5rem 0.25rem; }
   [data-testid="stSidebar"] button { width: 100%; }

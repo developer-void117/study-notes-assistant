@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-031: Study notes bolded whole definitions, so every bullet read as bold
+- Date: 2026-12-26
+- Stage: LLM
+- Symptom: in generated study notes, most bullets were bold from the term through the whole explanation, which was hard to scan.
+- Error: none (formatting of model output).
+- Root cause: the notes prompt said "definitions in bold", which the model read as "bold the definition".
+- Fix: the prompt now says to bold only the term, with an example (`**Paging**: …`); `NOTES_PROMPT_VERSION` bumped to `notes-v2` so cached notes in the old style are not reused (app/rag/prompt.py).
+- Regression test: none, because the wording is model behaviour; checked with one real request (terms bold, explanations plain).
+- Lesson: give the model a concrete example of the exact formatting wanted; bump the prompt version whenever the prompt changes.
+
 ## BUG-030: Usage counts in the header and sidebar lagged one action behind
 - Date: 2026-12-26
 - Stage: UI

@@ -20,6 +20,29 @@ citations (file + page) for every claim.
 
 [![CI/CD](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml)
 
+![A cited answer: the question, a four-point answer, a citation chip for os_notes.pdf page 5 and the expanded source passage](docs/images/answer.png)
+
+<table>
+<tr>
+<td width="68%"><img src="docs/images/notes-dark.png" alt="Study notes for a whole PDF in dark mode, each point citing its page"></td>
+<td width="32%"><img src="docs/images/phone.png" alt="The same answer on a phone-sized screen"></td>
+</tr>
+<tr>
+<td align="center"><sub>"make notes on ml notes": whole-document study notes, every point cited</sub></td>
+<td align="center"><sub>Phone layout</sub></td>
+</tr>
+</table>
+
+### At a glance
+
+| | |
+|---|---|
+| Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
+| Tests | **234** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
+| Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
+| Engineering log | [31 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
+
 ## Contents
 
 - [Architecture](#architecture)
@@ -467,7 +490,7 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Challenges faced
 
-Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (30 entries), where every bug is recorded with
+Drawn from [docs/BUGLOG.md](docs/BUGLOG.md) (31 entries), where every bug is recorded with
 its root cause, fix, regression test and lesson.
 
 - **A threshold that looked fine but wasn't (BUG-013).** The first "Not found" threshold
