@@ -7,7 +7,7 @@ else
 endif
 PY := $(BIN)/python
 
-.PHONY: venv lock install lint format test audit precommit clean
+.PHONY: venv lock install lint format test audit precommit clean api ui samples eval
 
 venv:
 	uv venv --python 3.11 .venv
@@ -37,6 +37,18 @@ audit:
 
 precommit:
 	$(BIN)/pre-commit run --all-files
+
+api:  ## FastAPI on :8000 (ENABLE_API_DOCS=true for /docs)
+	$(PY) -m uvicorn app.api.main:create_app --factory --host 127.0.0.1 --port 8000
+
+ui:   ## Streamlit on :8501
+	$(BIN)/streamlit run ui/streamlit_app.py
+
+samples:
+	$(PY) scripts/make_sample_pdf.py
+
+eval:
+	$(PY) eval/run_eval.py
 
 clean:
 	rm -rf .pytest_cache .ruff_cache

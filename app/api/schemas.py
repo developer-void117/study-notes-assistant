@@ -1,0 +1,112 @@
+"""Request/response models. Validation happens here, before any work is done."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.config import get_settings
+
+# C0/C1 control characters except tab and newline, plus zero-width / bidi overrides
+# (the latter can hide text from a human reading the question).
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_HARD_CAP = 10_000  # reject absurd payloads before doing any cleaning work
+
+
+def clean_question(value: str) -> str:
+    """Normalise a question: NFKC, strip control characters, collapse blank runs."""
+    value = unicodedata.normalize("NFKC", value)
+    value = _CONTROL.sub("", value)
+    value = re.sub(r"[ \t]+", " ", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return value.strip()
+
+
+class AskRequest(BaseModel):
+    """POST /ask body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(max_length=_HARD_CAP, examples=["What is a context switch?"])
+    stream: bool = True
+
+    @field_validator("question")
+    @classmethod
+    def _validate_question(cls, value: str) -> str:
+        cleaned = clean_question(value)
+        limit = get_settings().max_question_chars
+        if not cleaned:
+            raise ValueError("Question must not be empty.")
+        if len(cleaned) > limit:
+            raise ValueError(f"Question must be at most {limit} characters.")
+        return cleaned
+
+
+class SourceOut(BaseModel):
+    """A citation."""
+
+    n: int
+    file: str
+    page: int
+    chunk_id: str
+    score: float
+    snippet: str
+
+
+class AskResponse(BaseModel):
+    """Non-streaming POST /ask response."""
+
+    answer: str
+    status: Literal["answered", "not_found", "error"]
+    cached: bool
+    sources: list[SourceOut]
+    usage: dict[str, int] = Field(default_factory=dict)
+    error_code: str | None = None
+
+
+class IngestResponse(BaseModel):
+    """POST /ingest response."""
+
+    doc_id: str
+    filename: str
+    status: Literal["ingested", "skipped"]
+    num_pages: int
+    num_chunks: int
+    seconds: float
+
+
+class DocumentOut(BaseModel):
+    """An ingested document."""
+
+    doc_id: str
+    filename: str
+    num_pages: int
+    num_chunks: int
+    ingested_at: str
+
+
+class UsageResponse(BaseModel):
+    """GET /usage response."""
+
+    model: str
+    day: str
+    requests_used: int
+    requests_limit: int
+    requests_remaining: int
+    cache_hits: int
+    prompt_tokens: int
+    output_tokens: int
+    reset_at_utc: str
+    reset_at_display: str
+    rpm_limit: int
+    tpm_limit: int
+
+
+class HealthResponse(BaseModel):
+    """GET /health response."""
+
+    status: Literal["ok"] = "ok"
+    version: str

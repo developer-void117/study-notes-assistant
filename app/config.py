@@ -104,6 +104,10 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8501"])
     api_base_url: str = "http://localhost:8000"
 
+    # --- Server ---
+    warmup_models: bool = Field(default=True, description="Load ML models at API startup.")
+    enable_api_docs: bool = Field(default=False, description="Expose /docs (keep off in prod).")
+
     # --- Logging ---
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_json: bool = False

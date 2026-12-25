@@ -51,6 +51,8 @@ make install     # create .venv (Python 3.11) and install locked deps
 make lint        # ruff check + ruff format --check
 make test        # pytest
 make audit       # pip-audit + bandit
+make api         # uvicorn app.api.main:create_app --factory --port 8000
+make ui          # streamlit run ui/streamlit_app.py
 
 python -m app.ingestion <pdfs or folders> [--list] [--show-chunks N]   # ingest via CLI
 python -m app.retrieval "question"                                     # search via CLI
