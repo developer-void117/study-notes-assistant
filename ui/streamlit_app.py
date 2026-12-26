@@ -551,11 +551,6 @@ def auth_screen(guest_token: str | None = None) -> None:
                 else:
                     limit = settings.guest_prompt_limit
                     start_session(payload, f"You're a guest: {plural(limit, 'free prompt')}.")
-            st.html(
-                '<div class="sna-perks">'
-                f"<span>Guests get {plural(settings.guest_prompt_limit, 'free prompt')}.</span>"
-                "</div>"
-            )
 
 
 # --------------------------------------------------------------------------- header
