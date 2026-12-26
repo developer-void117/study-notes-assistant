@@ -578,3 +578,36 @@ def test_quiz_me_closes_the_document_menu(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert not at.exception
     assert at.session_state["view"] == "quiz"
     assert at.session_state[menu_key] is False
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {  # cookie secret too short
+            "redirect_uri": "http://localhost:8501/oauth2callback",
+            "cookie_secret": "short",
+            "google": {"client_id": "1234-x.apps.googleusercontent.com", "client_secret": "s"},
+        },
+        {  # [auth] pasted above the other settings, so they ended up inside it
+            "GEMINI_API_KEY": "not-a-real-key",
+            "redirect_uri": "http://localhost:8501/oauth2callback",
+            "cookie_secret": "x" * 43,
+            "google": {"client_id": "1234-x.apps.googleusercontent.com", "client_secret": "s"},
+        },
+    ],
+)
+def test_google_button_hidden_when_secrets_are_wrong(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth: dict
+) -> None:
+    """Misconfigured Google secrets hide the button (the reason goes to the log) and never crash."""
+    import os
+
+    os.environ.pop("GOOGLE_CLIENT_ID", None)
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data"))
+    at.secrets["auth"] = auth
+    try:
+        at.run()
+        assert not at.exception
+        assert not any(b.label == "Continue with Google" for b in at.button)
+    finally:
+        os.environ.pop("GOOGLE_CLIENT_ID", None)

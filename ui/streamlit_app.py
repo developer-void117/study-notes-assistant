@@ -80,21 +80,64 @@ def load_hosted_secrets() -> int:
     return copied
 
 
-def google_enabled() -> bool:
-    """True when Sign in with Google is fully configured ([auth] + [auth.google] secrets)."""
+_GOOGLE_KEYS = ("client_id", "client_secret", "redirect_uri", "cookie_secret")
+
+
+def _secrets_dict() -> dict[str, Any]:
+    try:
+        return st.secrets.to_dict()
+    except Exception:  # no secrets at all
+        return {}
+
+
+def google_problem() -> str | None:
+    """Why Sign in with Google is off (None when fully configured). Never includes values."""
+    raw = _secrets_dict()
+    if any(k in raw for k in _GOOGLE_KEYS):
+        return "Google lines are at the top level: put them under [auth] / [auth.google]"
+    auth_raw = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+    if any(k.isupper() for k in auth_raw):
+        return "settings such as GEMINI_API_KEY ended up inside [auth]: move [auth] to the bottom"
     client_id = settings.google_client_id or ""
-    if not client_id.endswith(".apps.googleusercontent.com") or client_id.startswith("your-"):
-        return False  # unset or still the example placeholder: no half-working button
+    if not client_id:
+        return "no [auth.google] client_id in the secrets"
+    if client_id.startswith("your-") or not client_id.endswith(".apps.googleusercontent.com"):
+        return "[auth.google] client_id is a placeholder or not a Google OAuth client ID"
     try:
         auth = st.secrets["auth"]
+    except (KeyError, FileNotFoundError, AttributeError):
+        return "no [auth] section in the secrets"
+    try:
         google = auth.get("google") or {}
         secret = str(google.get("client_secret") or "")
-        if not secret or secret.startswith("your-"):
-            return False
         cookie = str(auth.get("cookie_secret") or "")
-        return bool(auth.get("redirect_uri")) and len(cookie) >= 32
-    except (KeyError, FileNotFoundError, AttributeError):
-        return False
+        redirect = str(auth.get("redirect_uri") or "")
+    except AttributeError:
+        return "the [auth] section is not a table"
+    if not secret or secret.startswith("your-"):
+        return "[auth.google] client_secret is missing or a placeholder"
+    if not redirect:
+        return "[auth] redirect_uri is missing"
+    if not redirect.endswith("/oauth2callback"):
+        return "[auth] redirect_uri must end with /oauth2callback"
+    if len(cookie) < 32:
+        return "[auth] cookie_secret is missing or shorter than 32 characters"
+    return None
+
+
+_GOOGLE_LOGGED: set[str] = set()
+
+
+def google_enabled() -> bool:
+    """True when Sign in with Google is fully configured ([auth] + [auth.google] secrets)."""
+    problem = google_problem()
+    raw = _secrets_dict()
+    tried = "auth" in raw or any(k in raw for k in _GOOGLE_KEYS)
+    if problem and tried and problem not in _GOOGLE_LOGGED:
+        # The owner set Google up but something is off: say what, once (no values).
+        _GOOGLE_LOGGED.add(problem)
+        log.warning("google_signin_disabled", reason=problem)
+    return problem is None
 
 
 if load_hosted_secrets():
