@@ -132,7 +132,10 @@ def google_problem() -> str | None:
     return None
 
 
-_GOOGLE_LOGGED: set[str] = set()
+@st.cache_resource(show_spinner=False)
+def _google_logged() -> set[str]:
+    """Reasons already logged in this server process (the script re-runs on every click)."""
+    return set()
 
 
 def google_enabled() -> bool:
@@ -140,9 +143,10 @@ def google_enabled() -> bool:
     problem = google_problem()
     raw = _secrets_dict()
     tried = "auth" in raw or any(k in raw for k in _GOOGLE_KEYS)
-    if problem and tried and problem not in _GOOGLE_LOGGED:
+    logged = _google_logged()
+    if problem and tried and problem not in logged:
         # The owner set Google up but something is off: say what, once (no values).
-        _GOOGLE_LOGGED.add(problem)
+        logged.add(problem)
         log.warning("google_signin_disabled", reason=problem)
     return problem is None
 
@@ -1072,26 +1076,12 @@ def _job_line(job: dict[str, Any]) -> None:
         st.warning(f"{name}: {job['message']}", icon=":material/error:")
 
 
-@st.fragment(run_every=2)
-def _live_progress() -> None:
-    """Re-runs every 2 s (only this fragment) while vectors are being built."""
-    token = current_token()
-    if not token:
-        return
-    try:
-        status = get_client().indexing(token)
-    except ApiError:
-        return
-    for job in status["jobs"]:
-        _job_line(job)
-    running = [j for j in status["jobs"] if j["state"] in ("queued", "indexing")]
-    if not running:
-        st.session_state.indexing_busy = False
-        st.rerun()  # finished (or paused): one full rerun stops the polling
-
-
 def indexing_panel(token: str) -> None:
-    """Progress of background indexing. Polls only while a job is actually running."""
+    """Progress of background indexing, as of this redraw.
+
+    It never polls: the page only changes when the user does something (they asked for no
+    automatic refreshes). "Check progress" redraws on demand.
+    """
     try:
         status = get_client().indexing(token)
     except ApiError:
@@ -1104,7 +1094,9 @@ def indexing_panel(token: str) -> None:
                 ":material/info: You can ask questions and make notes already. "
                 "Smart (meaning-based) search is being added in the background."
             )
-            _live_progress()
+            for job in status["jobs"]:
+                _job_line(job)
+            st.button("Check progress", icon=":material/refresh:", key="index_check")
     else:
         for job in status["jobs"]:
             if job["state"] in ("paused", "failed"):
@@ -1119,13 +1111,16 @@ body { margin: 0; font-family: Inter, "Segoe UI", system-ui, sans-serif; color: 
   font-variant-numeric: tabular-nums; }
 .l { font-size: .74rem; opacity: .7; }
 .bar { height: 5px; background: #E4DAC6; border-radius: 5px; margin-top: .5rem; overflow: hidden; }
-.bar i { display: block; height: 100%; width: 0; background: __COLOR__;
-  transition: width 1s linear; }
+.bar i { display: block; height: 100%; width: 0; transition: width 1s linear; }
 </style>
-<div class="w"><span class="t" id="t">--:--</span><span class="l">__LABEL__</span></div>
+<div class="w"><span class="t" id="t">--:--</span><span class="l" id="l"></span></div>
 <div class="bar"><i id="b"></i></div>
 <script>
-const total = __TOTAL__ * 1000, end = Date.now() + __LEFT__ * 1000;
+// Everything runs in the browser from fixed end times, so a page redraw never resets it
+// and the server is never polled. Focus, then the break, then "Ready".
+const focusEnd = __END__, focusLen = __TOTAL__ * 1000, breakLen = __BREAK__ * 1000;
+const breakEnd = focusEnd + breakLen;
+let phase = "";
 function beep() {
   try {
     const c = new (window.AudioContext || window.webkitAudioContext)();
@@ -1134,26 +1129,39 @@ function beep() {
     o.start(); setTimeout(() => { o.stop(); c.close(); }, 450);
   } catch (e) {}
 }
+function mmss(ms) {
+  const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+}
 function tick() {
-  const left = Math.max(0, end - Date.now());
-  const m = Math.floor(left / 60000), s = Math.floor((left % 60000) / 1000);
-  document.getElementById("t").textContent =
-    String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
-  document.getElementById("b").style.width = (100 * (1 - left / total)) + "%";
-  if (left <= 0) { clearInterval(timer); document.getElementById("t").textContent = "Done";
-    beep(); }
+  const now = Date.now(), t = document.getElementById("t"), l = document.getElementById("l");
+  const b = document.getElementById("b");
+  let next;
+  if (now < focusEnd) {
+    next = "focus"; t.textContent = mmss(focusEnd - now); l.textContent = "focusing";
+    b.style.background = "#6B6F32"; b.style.width = (100 * (1 - (focusEnd - now) / focusLen)) + "%";
+  } else if (now < breakEnd) {
+    next = "break"; t.textContent = mmss(breakEnd - now);
+    l.textContent = "break: stretch, drink water";
+    b.style.background = "#C9A36F"; b.style.width = (100 * (1 - (breakEnd - now) / breakLen)) + "%";
+  } else {
+    next = "done"; t.textContent = "Ready"; l.textContent = "for another session";
+    b.style.width = "100%"; clearInterval(timer);
+  }
+  if (phase && next !== phase) beep();
+  phase = next;
 }
 const timer = setInterval(tick, 1000); tick();
 </script>"""
 
 
-def _countdown(seconds_left: int, total_minutes: int, label: str, color: str) -> None:
-    """A live mm:ss countdown drawn in the browser (no reruns needed to tick)."""
+def _countdown(focus_ends_at: float, total_minutes: int) -> None:
+    """Live focus + break countdown drawn in the browser. The HTML only depends on the
+    session's end time, so redraws leave the running timer alone (no reruns, no polling)."""
     page = (
-        _COUNTDOWN.replace("__LEFT__", str(max(0, int(seconds_left))))
+        _COUNTDOWN.replace("__END__", str(int(focus_ends_at * 1000)))
         .replace("__TOTAL__", str(max(1, int(total_minutes)) * 60))
-        .replace("__LABEL__", esc(label))
-        .replace("__COLOR__", color)
+        .replace("__BREAK__", str(SHORT_BREAK * 60))
     )
     components.html(page, height=62)
 
@@ -1163,8 +1171,8 @@ def _refresh_focus() -> None:
     refresh_study_caches()
 
 
-def _stop_focus(token: str, automatic: bool) -> None:
-    """Stop (or finish) the running session; the server works out the minutes."""
+def _stop_focus(token: str) -> None:
+    """Stop the running session early; the server works out the minutes."""
     try:
         result = get_client().focus_stop(token)
     except ApiError as err:
@@ -1172,65 +1180,58 @@ def _stop_focus(token: str, automatic: bool) -> None:
         st.session_state.delete_error = str(err)
         return
     _refresh_focus()
+    st.session_state.pop("focus_session", None)  # stopped by hand: no break timer
     minutes = int(result.get("minutes", 0))
     if result.get("completed"):
-        st.session_state.break_until = time.time() + SHORT_BREAK * 60
-        st.session_state.flash = (
-            f"Focus session done: {minutes} min. Take a {SHORT_BREAK}-minute break."
-        )
+        st.session_state.flash = f"Focus session done: {minutes} min added to today."
     elif minutes:
         st.session_state.flash = f"Stopped. {minutes} min added to today."
-    elif not automatic:
+    else:
         st.session_state.flash = "Stopped. Under a minute, so nothing was added."
 
 
-@st.fragment(run_every=5)
-def _focus_watch(token: str, ends_at: float) -> None:
-    """Checks every few seconds whether the session is over, then records it."""
-    if time.time() >= ends_at:
-        _stop_focus(token, automatic=True)
-        st.rerun(scope="app")
-
-
-@st.fragment(run_every=5)
-def _break_watch(ends_at: float) -> None:
-    if time.time() >= ends_at:
-        st.session_state.pop("break_until", None)
-        st.session_state.flash = "Break over. Ready for another focus session?"
-        st.rerun(scope="app")
-
-
 def focus_panel(token: str) -> None:
-    """Pomodoro timer: pick a length, start, and the server records the minutes."""
+    """Pomodoro timer: pick a length, start; the browser counts down, the server records.
+
+    Nothing here re-runs on a timer. A session that ran out is credited by the server the
+    next time the page is drawn for any reason.
+    """
     try:
         state = cached_focus(token)
+        active = state.get("active")
+        if active and float(active["ends_at"]) <= time.time():  # cached from before it ended
+            cached_focus.clear()
+            state = cached_focus(token)
+            active = state.get("active")
     except ApiError:
         return
+    if state.get("just_finished"):
+        refresh_study_caches()
+        done = int(state["just_finished"].get("minutes", 0))
+        st.toast(f"Focus session done: {done} min added to today.", icon=":material/timer:")
     today = int(state.get("today_minutes", 0))
     st.html(
         '<div class="sna-focus-head" style="margin-top:.9rem">'
         '<div class="sna-side-title">Focus timer</div>'
         f"<small>Today: {esc(format_minutes(today))}</small></div>"
     )
-    active = state.get("active")
     if active:
-        left = int(active["seconds_left"])
-        _countdown(left, int(active["planned_minutes"]), "focusing", "#6B6F32")
-        _focus_watch(token, time.time() + left)
+        ends_at, planned = float(active["ends_at"]), int(active["planned_minutes"])
+        st.session_state.focus_session = (ends_at, planned)  # lets the break show after it
+        _countdown(ends_at, planned)
         if st.button(
             "Stop", icon=":material/stop_circle:", key="focus_stop", width="stretch",
             help="Whole minutes so far are added to today.",
         ):  # fmt: skip
-            _stop_focus(token, automatic=False)
+            _stop_focus(token)
             st.rerun()
         return
-    break_until = st.session_state.get("break_until")
-    if break_until and break_until > time.time():
-        _countdown(int(break_until - time.time()), SHORT_BREAK, "break", "#C9A36F")
-        _break_watch(float(break_until))
+    last = st.session_state.get("focus_session")
+    if last and time.time() < last[0] + SHORT_BREAK * 60:
+        _countdown(*last)  # same HTML as during the session: the break keeps running
         if st.button("Skip break", icon=":material/skip_next:", key="break_skip",
                      width="stretch"):  # fmt: skip
-            st.session_state.pop("break_until", None)
+            st.session_state.pop("focus_session", None)
             st.rerun()
         return
     choices = [int(c) for c in state.get("choices", [15, 25, 50])]
@@ -1253,7 +1254,7 @@ def focus_panel(token: str) -> None:
             handle_api_error(err)
             st.toast(str(err), icon=":material/error:")
             return
-        st.session_state.pop("break_until", None)
+        st.session_state.pop("focus_session", None)
         _refresh_focus()
         st.rerun()
 

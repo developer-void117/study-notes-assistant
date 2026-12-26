@@ -19,6 +19,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -200,6 +201,28 @@ _POOLS: dict[str, Any] = {}
 _POOLS_LOCK = threading.Lock()
 
 
+_IDLE_PING_SECONDS = 30.0
+_LAST_USED: dict[int, float] = {}
+
+
+def _mark_used(conn: Any) -> None:
+    """Pool ``reset`` hook: remember when this connection went back to the pool."""
+    if len(_LAST_USED) > 200:  # closed connections leave entries behind; a ping is harmless
+        _LAST_USED.clear()
+    _LAST_USED[id(conn)] = time.monotonic()
+
+
+def _check_if_idle(conn: Any) -> None:
+    """Pool ``check`` hook: ping a connection only if it has been idle a while."""
+    used = _LAST_USED.get(id(conn))
+    if used is not None and time.monotonic() - used < _IDLE_PING_SECONDS:
+        return
+    from psycopg_pool import ConnectionPool
+
+    ConnectionPool.check_connection(conn)  # raises if dead, so the pool replaces it
+    _LAST_USED[id(conn)] = time.monotonic()
+
+
 def _shared_pool(url: str) -> Any:
     with _POOLS_LOCK:
         pool = _POOLS.get(url)
@@ -214,7 +237,10 @@ def _shared_pool(url: str) -> Any:
                 max_size=5,
                 timeout=30,
                 max_idle=120,
-                check=ConnectionPool.check_connection,  # survive Neon scaling to zero
+                # Ping only connections that sat idle (Neon may have scaled to zero since):
+                # a ping on every checkout doubled the round trips of each page redraw.
+                check=_check_if_idle,
+                reset=_mark_used,
                 # PgBouncer (Neon's "-pooler" host) and server-side prepared statements
                 # do not mix in transaction mode.
                 kwargs={"prepare_threshold": None, "connect_timeout": 15},

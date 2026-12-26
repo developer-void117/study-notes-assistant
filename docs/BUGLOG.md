@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-051: The live app kept "loading" by itself
+- Date: 2026-12-26
+- Stage: UI / performance
+- Symptom: on the deployed app the page showed its running indicator without the user doing anything, and each click felt slow.
+- Error: none
+- Root cause: three timed fragments re-ran parts of the page on their own: upload progress every 2 s while a PDF was indexed, and the focus and break watchers every 5 s. Each run went to the server (and the database). On top of that, the Postgres pool pinged the database before every query, doubling the round trips of every redraw. Locally (SQLite) none of this was noticeable.
+- Fix: no timed reruns at all. The focus countdown and the 5-minute break run in the browser from fixed end times (a redraw never resets them); the server credits a finished session on the next redraw. Upload progress shows a snapshot with a "Check progress" button. The pool pings a connection only after 30 s idle (ui/streamlit_app.py, app/db.py). Also: the Google-configuration log line is now written once per process, not on every redraw.
+- Regression test: tests/test_db_pool.py; checked in a browser on a throwaway data folder: 0 messages from the browser while idle for 15 s, and the timer kept counting across a click elsewhere.
+- Lesson: test performance against the real deployment's database, not only SQLite; every rerun of a Streamlit page is a server round trip.
+
 ## BUG-050: Document menu stayed open over the page after "Quiz me"
 - Date: 2026-12-26
 - Stage: UI
