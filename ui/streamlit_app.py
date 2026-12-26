@@ -175,6 +175,9 @@ st.set_page_config(
 st.html(
     """
 <style>
+/* No fade while a click is processed: Streamlit dims everything being redrawn after 0.5 s,
+   which on the hosted app (remote database) made each click look like a white reload. */
+[data-stale="true"], [data-stale="true"] * { opacity: 1 !important; transition: none !important; }
 :root {
   --sna-brown: #6B5646; --sna-brown-soft: #8A705C; --sna-sand: #E3BE92;
   --sna-cream: #DFD3B3; --sna-stone: #C4BFBC; --sna-olive: #6B6F32; --sna-ink: #363636;
@@ -1358,8 +1361,12 @@ def day_card(token: str, day: str) -> None:
     st.html(f'<div class="sna-daycard"><h5>{esc(title)}</h5>{body}</div>')
 
 
+@st.fragment
 def calendar_panel(token: str) -> None:
-    """Month view: each day shaded by focus minutes, a dot for study actions, totals."""
+    """Month view: each day shaded by focus minutes, a dot for study actions, totals.
+
+    A fragment: picking a day or month redraws only the calendar, not the whole page.
+    """
     month = st.session_state.get("cal_month")
     try:
         cal = cached_calendar(token, month)
@@ -1371,14 +1378,14 @@ def calendar_panel(token: str) -> None:
         prev, title, nxt = st.columns([1, 4, 1], vertical_alignment="center")
         if prev.button("", icon=":material/chevron_left:", key="cal_prev", help="Previous month"):
             st.session_state.cal_month = _shift_month(month, -1)
-            st.rerun()
+            st.rerun(scope="fragment")
         label = datetime.strptime(month + "-01", "%Y-%m-%d").strftime("%B %Y")
         title.html(f'<div class="sna-cal-month">{esc(label)}</div>')
         at_today = month >= str(cal["today"])[:7]
         if nxt.button("", icon=":material/chevron_right:", key="cal_next", help="Next month",
                       disabled=at_today):  # fmt: skip
             st.session_state.cal_month = _shift_month(month, 1)
-            st.rerun()
+            st.rerun(scope="fragment")
     days = cal["days"]
     st.html(
         '<div class="sna-cal-head"><b>M</b><b>T</b><b>W</b><b>T</b><b>F</b><b>S</b><b>S</b></div>'

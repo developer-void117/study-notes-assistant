@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-055: Every click on the live app made the page look white, like a reload
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: On the hosted app, clicking anything (a calendar day, Progress, Profile) washed the page out for a moment, as if it were reloading.
+- Error: none (visual)
+- Root cause: Streamlit marks every element that is waiting to be redrawn as stale and fades it to opacity 0.33 when a redraw takes over 0.5 s. Locally redraws finish sooner, so it rarely showed; with the remote free database it showed on most clicks. Reproduced on a throwaway copy with 120 ms added to each database trip: 11 stale elements, lowest opacity 0.33.
+- Fix: Global CSS in `ui/streamlit_app.py` keeps `[data-stale="true"]` elements at full opacity with no transition. The calendar is now a fragment, so picking a day or month redraws only the calendar. Same slowed copy afterwards: lowest opacity 1.00 for a calendar click and a view switch.
+- Regression test: none, because Streamlit's AppTest does not apply CSS; checked with Playwright on the slowed throwaway copy (calendar tests in `tests/test_ui.py` cover the fragment).
+- Lesson: Test UI feel with production-like latency, not only on a fast local machine.
+
 ## BUG-054: Keyword search got slower for everyone as more people used the app
 - Date: 2026-12-26
 - Stage: retrieval
