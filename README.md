@@ -59,7 +59,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **397** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **398** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -346,7 +346,8 @@ pgvector. Both sign up with your GitHub account.
      ```toml
      [auth]
      redirect_uri = "https://<your-app>.streamlit.app/oauth2callback"
-     cookie_secret = "a-new-long-random-string"
+     cookie_secret = "a-new-long-random-string"   # 32+ characters: secrets.token_urlsafe(48)
+     expose_tokens = "id"                          # the app verifies Google's ID token
 
      [auth.google]
      client_id = "....apps.googleusercontent.com"

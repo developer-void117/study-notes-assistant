@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-052: Live Google sign-in had no ID token (missing setting in my deploy steps)
+- Date: 2026-12-26
+- Stage: docs / UI
+- Symptom: on the deployed app, Continue with Google signed the user in at Google, then the app said "Google sign-in is missing its ID token".
+- Error: none (the app's own message)
+- Root cause: the app verifies Google's ID token, which Streamlit only exposes with `expose_tokens = "id"` under `[auth]`. The local secrets example had it, but the live-deploy steps in the README (and in my instructions) left it out. The configuration check didn't test for it either, so the button showed although sign-in could not finish.
+- Fix: README example includes `expose_tokens = "id"`; the configuration check treats its absence as a problem (button hidden, reason logged) (README.md, ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_google_button_hidden_when_secrets_are_wrong (new case)
+- Lesson: generate deploy instructions from the working example file instead of retyping them, and make the configuration check cover every key the flow needs.
+
 ## BUG-051: The live app kept "loading" by itself
 - Date: 2026-12-26
 - Stage: UI / performance

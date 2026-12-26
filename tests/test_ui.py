@@ -588,6 +588,11 @@ def test_quiz_me_closes_the_document_menu(monkeypatch: pytest.MonkeyPatch, tmp_p
             "cookie_secret": "short",
             "google": {"client_id": "1234-x.apps.googleusercontent.com", "client_secret": "s"},
         },
+        {  # BUG-052: expose_tokens left out, so the ID token never reaches the app
+            "redirect_uri": "http://localhost:8501/oauth2callback",
+            "cookie_secret": "x" * 43,
+            "google": {"client_id": "1234-x.apps.googleusercontent.com", "client_secret": "s"},
+        },
         {  # [auth] pasted above the other settings, so they ended up inside it
             "GEMINI_API_KEY": "not-a-real-key",
             "redirect_uri": "http://localhost:8501/oauth2callback",

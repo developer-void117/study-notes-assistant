@@ -129,6 +129,11 @@ def google_problem() -> str | None:
         return "[auth] redirect_uri must end with /oauth2callback"
     if len(cookie) < 32:
         return "[auth] cookie_secret is missing or shorter than 32 characters"
+    tokens = auth.get("expose_tokens")
+    exposed = [tokens] if isinstance(tokens, str) else list(tokens or [])
+    if "id" not in exposed:
+        # Without it Google signs the user in but the app never sees who they are (BUG-052).
+        return '[auth] expose_tokens = "id" is missing'
     return None
 
 
