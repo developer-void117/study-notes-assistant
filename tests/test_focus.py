@@ -126,3 +126,32 @@ def test_focus_api_routes(tmp_path: Path) -> None:
     assert client.post("/focus/start", json={"minutes": 25}, headers=as_guest).status_code == 403
     del client.headers["Authorization"]
     assert client.get("/focus").status_code == 401
+
+
+def test_day_detail_lists_sessions_and_actions(tmp_path: Path) -> None:
+    focus, accounts, user, clock = make_focus(tmp_path)
+    today = accounts.today(user).isoformat()
+    focus.start(user, 25)
+    clock.now += 25 * 60
+    focus.stop(user)
+    focus.start(user, 50)
+    clock.now += 12 * 60 + 5
+    focus.stop(user)
+    accounts.record_activity(user, "questions")
+    accounts.record_activity(user, "notes")
+    info = focus.day_detail(user, today)
+    assert info["today"] and not info["future"] and info["minutes"] == 37
+    assert [(s["minutes"], s["completed"]) for s in info["sessions"]] == [(25, True), (12, False)]
+    assert len(info["sessions"][0]["start"]) == 5  # HH:MM in the user's timezone
+    assert (info["questions"], info["notes"], info["uploads"]) == (1, 1, 0)
+    empty = focus.day_detail(user, "2020-01-01")
+    assert empty["sessions"] == [] and empty["minutes"] == 0 and empty["questions"] == 0
+    with pytest.raises(FocusError):
+        focus.day_detail(user, "26-12-2026")
+
+
+def test_calendar_day_api_route(tmp_path: Path) -> None:
+    client, _, _ = make_client(tmp_path)
+    client.headers.update(HEADERS)
+    assert client.get("/calendar/day", params={"day": "2026-12-26"}).json()["day"] == "2026-12-26"
+    assert client.get("/calendar/day", params={"day": "2026-12"}).status_code == 422

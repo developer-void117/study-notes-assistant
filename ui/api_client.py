@@ -188,6 +188,12 @@ class ApiClient:
             "GET", "/calendar", params=params, headers=self._headers(None, token)
         ).json()
 
+    def calendar_day(self, token: str, day: str) -> dict[str, Any]:
+        """GET /calendar/day?day=YYYY-MM-DD."""
+        return self._request(
+            "GET", "/calendar/day", params={"day": day}, headers=self._headers(None, token)
+        ).json()
+
     def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
         """PATCH /me/study."""
         body = {k: v for k, v in fields.items() if k in ("exam", "level", "exam_date")}

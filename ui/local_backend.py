@@ -296,6 +296,13 @@ class LocalBackend:
         except AccountError as exc:
             raise self._account_error(exc) from exc
 
+    def calendar_day(self, token: str, day: str) -> dict[str, Any]:
+        """One day in detail: focus sessions and study actions."""
+        try:
+            return self.container.focus.day_detail(self._principal(token), day)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
     def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
         """Change exam, level or exam date."""
         principal = self._principal(token)

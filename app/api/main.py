@@ -383,6 +383,14 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         """Stop the running session and credit the whole minutes spent."""
         return await run_in_threadpool(container.focus.stop, user)
 
+    @app.get("/calendar/day", dependencies=auth, tags=["study"])
+    async def study_calendar_day(
+        day: str = Query(pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """One day in detail: focus sessions (local start times) and study actions."""
+        return await run_in_threadpool(container.focus.day_detail, user, day)
+
     @app.get("/calendar", dependencies=auth, tags=["study"])
     async def study_calendar(
         month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),

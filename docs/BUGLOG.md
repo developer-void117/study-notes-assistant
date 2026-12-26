@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-047: Calendar day card reused the streak strip's CSS class
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: while building the clickable calendar, the day detail card rendered as a narrow centred column on phones, and the streak card's week days suddenly showed white boxes. Caught in screenshots before commit.
+- Error: none (computed style of the card was `display: grid; justify-items: center`)
+- Root cause: the new card used the class `sna-day`, which the streak week strip already uses. Each component picked up the other's rules.
+- Fix: the card is now `sna-daycard` (ui/streamlit_app.py).
+- Regression test: none, because Streamlit's test runner does not apply page CSS; checked with Playwright screenshots of both components on a throwaway data folder.
+- Lesson: grep for a CSS class name before introducing it; prefix component classes by component.
+
 ## BUG-046: New chat button disabled on the Progress and Profile pages
 - Date: 2026-12-26
 - Stage: UI

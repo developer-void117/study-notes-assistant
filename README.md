@@ -59,7 +59,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **390** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **393** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -215,7 +215,8 @@ sets one on the profile page.
   in the browser; when it ends the minutes are saved and a 5-minute break starts. *Stop*
   early and the whole minutes so far still count. Focus time also keeps your streak going.
 - **Calendar:** in the sidebar, under the timer. Darker days mean more focus time, a dot
-  means you studied that day, and you can step back through earlier months.
+  means you studied that day, and you can step back through earlier months. Tap any day to
+  see its focus sessions (start time, minutes, finished or stopped) and what you studied.
 - **Profile:** stats, display name, timezone, daily goal, password change (signs out your
   other sessions) and account deletion (password plus a confirmation tick).
 - **Attach** PDFs with the **+** in the message box, one or several at once (max 20 MB,
@@ -277,6 +278,7 @@ Everything except `/health`, `/usage` and the `/auth/register|login|guest` route
 | `POST /auth/logout` | Ends the session (a guest's data is deleted) | default |
 | `GET /me`, `PATCH /me` | Profile, streak and stats; update name, timezone, daily goal | default |
 | `GET /focus`, `POST /focus/start`, `POST /focus/stop` | Pomodoro state; start (15/25/50 min) or stop a focus session | default |
+| `GET /calendar/day?day=YYYY-MM-DD` | One day: focus sessions with local start times, questions, notes and uploads | default |
 | `GET /calendar?month=YYYY-MM` | Day-by-day focus minutes and study actions, with today / week / month totals | default |
 | `POST /me/password`, `/me/delete` | Change password (other sessions signed out); delete the account | auth limit |
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |

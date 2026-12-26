@@ -478,3 +478,24 @@ def test_guests_see_no_focus_timer(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     next(b for b in at.button if b.label == "Continue as guest").click().run()
     assert not at.exception
     assert not any(b.label == "Start focus" for b in at.button)
+
+
+def test_clicking_a_calendar_day_shows_its_details(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import re
+    from datetime import datetime as dt
+
+    at = _signed_up(monkeypatch, tmp_path)
+    html = " ".join(str(h.proto) for h in at.get("html"))
+    assert "(today)" in html  # today is picked by default
+    shown = re.search(r"sna-cal-month[^>]*>(\w+ \d{4})<", html.replace("\\", ""))
+    assert shown
+    month = dt.strptime(shown.group(1), "%B %Y").strftime("%Y-%m")
+    at.session_state[f"calday_{month}"] = 1  # what clicking day 1 does
+    at.run()
+    assert not at.exception
+    html = " ".join(str(h.proto) for h in at.get("html"))
+    day_one = dt.strptime(f"{month}-01", "%Y-%m-%d").strftime("%A %d %B")
+    assert day_one in html and "(today)" not in html.split(day_one)[1][:20]
+    assert "Nothing recorded on this day." in html or "still ahead" in html

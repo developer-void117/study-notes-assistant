@@ -19,8 +19,9 @@ import math
 import time
 import uuid
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.accounts.service import AccountError, Principal
 from app.db import Database
@@ -183,6 +184,51 @@ class FocusService:
                 (user.user_id, day.isoformat()),
             ).fetchone()
         return int(row["m"])
+
+    # ------------------------------------------------------------------ one day
+    def day_detail(self, user: Principal, day: str) -> dict[str, Any]:
+        """Everything recorded on one day: focus sessions (local start times) and actions."""
+        try:
+            when = date.fromisoformat(day)
+        except ValueError as exc:
+            raise FocusError(400, "Day must look like 2026-12-26.") from exc
+        if not user.is_guest:
+            self._close_expired(user)
+        try:
+            zone = ZoneInfo(user.timezone)
+        except Exception:  # an unknown zone name: fall back to UTC
+            zone = ZoneInfo("UTC")
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT started_at, planned_minutes, minutes FROM focus_sessions "
+                "WHERE user_id = ? AND day = ? AND minutes IS NOT NULL AND minutes > 0 "
+                "ORDER BY started_at",
+                (user.user_id, when.isoformat()),
+            ).fetchall()
+            act = conn.execute(
+                "SELECT questions, notes, uploads FROM activity WHERE user_id = ? AND day = ?",
+                (user.user_id, when.isoformat()),
+            ).fetchone()
+        sessions = [
+            {
+                "start": datetime.fromtimestamp(float(r["started_at"]), zone).strftime("%H:%M"),
+                "planned_minutes": int(r["planned_minutes"]),
+                "minutes": int(r["minutes"]),
+                "completed": int(r["minutes"]) >= int(r["planned_minutes"]),
+            }
+            for r in rows
+        ]
+        today = self._today(user)
+        return {
+            "day": when.isoformat(),
+            "today": when == today,
+            "future": when > today,
+            "minutes": sum(s["minutes"] for s in sessions),
+            "sessions": sessions,
+            "questions": int(act["questions"]) if act else 0,
+            "notes": int(act["notes"]) if act else 0,
+            "uploads": int(act["uploads"]) if act else 0,
+        }
 
     # ------------------------------------------------------------------ calendar
     def calendar(self, user: Principal, month: str | None = None) -> dict[str, Any]:

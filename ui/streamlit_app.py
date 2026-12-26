@@ -365,6 +365,27 @@ img, video, iframe { max-width: 100%; height: auto; }
   border-radius: 50%; background: var(--sna-brown); }
 .sna-cal span.today { box-shadow: 0 0 0 2px var(--sna-brown); }
 .sna-cal span.future { opacity: .45; }
+.sna-cal-head { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px;
+  margin-top: .2rem; }
+.sna-cal-head b { font-size: .62rem; text-align: center; opacity: .55; font-weight: 600; }
+.st-key-calgrid [data-testid="stButtonGroup"] > div { display: grid !important;
+  grid-template-columns: repeat(7, 1fr); gap: 3px !important; width: 100%; }
+.st-key-calgrid [data-testid="stButtonGroup"] > div > button { aspect-ratio: 1; min-height: 0;
+  min-width: 0; width: 100%; padding: 0; border-radius: 7px; font-size: .72rem;
+  background: rgba(255,255,255,.55); border: 1px solid #E6DCC9; color: inherit;
+  position: relative; justify-content: center; }
+.st-key-calgrid [data-testid="stButtonGroup"] > div > button p { font-size: .72rem; }
+.st-key-calgrid [data-testid="stButtonGroup"] > div > button:hover {
+  border-color: var(--sna-brown); }
+.st-key-calgrid [data-testid="stButtonGroup"] > div > button[aria-checked="true"] {
+  outline: 2px solid var(--sna-brown); outline-offset: 1px; font-weight: 700; }
+.sna-daycard { background: rgba(255,255,255,.6); border: 1px solid #E6DCC9; border-radius: 12px;
+  padding: .55rem .7rem; margin-top: .45rem; font-size: .8rem; text-align: left; }
+.sna-daycard h5 { margin: 0 0 .2rem; font-size: .84rem; color: var(--sna-brown); }
+.sna-daycard .big { font-size: 1.05rem; font-weight: 700; color: var(--sna-olive); }
+.sna-daycard ul { margin: .25rem 0 .2rem !important; padding-left: 1rem; }
+.sna-daycard ul, .sna-daycard li { margin: 0; font-size: .8rem; line-height: 1.45; }
+.sna-daycard .muted { opacity: .65; }
 .sna-cal-sum { display: grid; grid-template-columns: repeat(3, 1fr); gap: .3rem;
   margin: .5rem 0 .2rem; text-align: center; }
 .sna-cal-sum div { background: rgba(255,255,255,.55); border: 1px solid #E6DCC9;
@@ -439,6 +460,12 @@ def cached_focus(token: str) -> dict[str, Any]:
 def cached_calendar(token: str, month: str | None) -> dict[str, Any]:
     """One month of focus minutes and study actions; cleared on start and stop."""
     return get_client().calendar(token, month)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_day(token: str, day: str) -> dict[str, Any]:
+    """One day of focus sessions and study actions; cleared on start and stop."""
+    return get_client().calendar_day(token, day)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -1074,6 +1101,7 @@ def _countdown(seconds_left: int, total_minutes: int, label: str, color: str) ->
 def _refresh_focus() -> None:
     cached_focus.clear()
     cached_calendar.clear()
+    cached_day.clear()
     cached_me.clear()
 
 
@@ -1189,6 +1217,85 @@ def _level(minutes: int) -> str:
     return "l3" if minutes < 120 else "l4"
 
 
+def _calendar_css(days: list[dict[str, Any]], first_weekday: int) -> str:
+    """Per-day look for the clickable grid: offset, shading, today ring, studied dot."""
+    sel = '.st-key-calgrid [data-testid="stButtonGroup"] > div > button'
+    rules = [f"{sel}:first-child {{ grid-column-start: {first_weekday + 1}; }}"]
+    groups: dict[str, list[str]] = {}
+    for n, d in enumerate(days, start=1):
+        for cls in (
+            _level(int(d["minutes"])),
+            "act" if int(d["actions"]) else "",
+            "today" if d["today"] else "",
+            "future" if d["future"] else "",
+        ):
+            if cls:
+                groups.setdefault(cls, []).append(f"{sel}:nth-child({n})")
+    looks = {
+        "l1": "background:#ECE9D2;border-color:#DCD8B5;",
+        "l2": "background:#D3D3A6;border-color:#C2C28E;",
+        "l3": "background:#A3A766;border-color:#8F9356;color:#FBF8EC;",
+        "l4": "background:#6B6F32;border-color:#6B6F32;color:#FBF8EC;",
+        "today": "box-shadow:0 0 0 2px #6B5646;",
+        "future": "opacity:.45;",
+    }
+    for cls, look in looks.items():
+        if groups.get(cls):
+            rules.append(f"{', '.join(groups[cls])} {{ {look} }}")
+    if groups.get("act"):
+        after = ", ".join(f"{g}::after" for g in groups["act"])
+        rules.append(
+            f'{after} {{ content:""; position:absolute; bottom:3px; left:50%; width:4px;'
+            " height:4px; margin-left:-2px; border-radius:50%; background:#6B5646; }"
+        )
+    return "\n".join(rules)
+
+
+def day_card(token: str, day: str) -> None:
+    """What happened on one day: focus sessions with start times, and study actions."""
+    try:
+        info = cached_day(token, day)
+    except ApiError:
+        return
+    title = datetime.strptime(day, "%Y-%m-%d").strftime("%A %d %B")
+    if info.get("today"):
+        title += " (today)"
+    if info.get("future"):
+        st.html(
+            f'<div class="sna-daycard"><h5>{esc(title)}</h5>'
+            '<span class="muted">This day is still ahead.</span></div>'
+        )
+        return
+    sessions = info.get("sessions", [])
+    lines = []
+    for item in sessions:
+        done = int(item["minutes"])
+        planned = int(item["planned_minutes"])
+        what = f"{done} min" if item["completed"] else f"{done} of {planned} min (stopped)"
+        lines.append(f"<li>{esc(item['start'])} · {esc(what)}</li>")
+    questions, notes, uploads = (int(info.get(k, 0)) for k in ("questions", "notes", "uploads"))
+    acts = [plural(questions, "question")] if questions else []
+    if notes:
+        acts.append(f"{notes} {'set' if notes == 1 else 'sets'} of notes")
+    if uploads:
+        acts.append(plural(uploads, "upload"))
+    if not sessions and not acts:
+        body = '<span class="muted">Nothing recorded on this day.</span>'
+    else:
+        body = (
+            f'<span class="big">{esc(format_minutes(int(info.get("minutes", 0))))}</span>'
+            f' <span class="muted">focus · {esc(plural(len(sessions), "session"))}</span>'
+        )
+        if lines:
+            body += f"<ul>{''.join(lines)}</ul>"
+        body += (
+            f'<div class="muted">Studied: {esc(", ".join(acts))}</div>'
+            if acts
+            else '<div class="muted">No questions, notes or uploads.</div>'
+        )
+    st.html(f'<div class="sna-daycard"><h5>{esc(title)}</h5>{body}</div>')
+
+
 def calendar_panel(token: str) -> None:
     """Month view: each day shaded by focus minutes, a dot for study actions, totals."""
     month = st.session_state.get("cal_month")
@@ -1210,32 +1317,26 @@ def calendar_panel(token: str) -> None:
                       disabled=at_today):  # fmt: skip
             st.session_state.cal_month = _shift_month(month, 1)
             st.rerun()
-    cells = ["<b>M</b><b>T</b><b>W</b><b>T</b><b>F</b><b>S</b><b>S</b>"]
-    cells += ['<span class="blank"></span>'] * int(cal["first_weekday"])
-    for d in cal["days"]:
-        minutes, actions = int(d["minutes"]), int(d["actions"])
-        classes = " ".join(
-            c
-            for c in (
-                _level(minutes),
-                "act" if actions else "",
-                "today" if d["today"] else "",
-                "future" if d["future"] else "",
-            )
-            if c
+    days = cal["days"]
+    st.html(
+        '<div class="sna-cal-head"><b>M</b><b>T</b><b>W</b><b>T</b><b>F</b><b>S</b><b>S</b></div>'
+    )
+    st.html(f"<style>{_calendar_css(days, int(cal['first_weekday']))}</style>")
+    today_day = next((int(d["day"][-2:]) for d in days if d["today"]), None)
+    with st.container(key="calgrid"):
+        picked = st.pills(
+            "Day",
+            [int(d["day"][-2:]) for d in days],
+            default=today_day,
+            key=f"calday_{month}",
+            label_visibility="collapsed",
+            width="stretch",
         )
-        when = datetime.strptime(d["day"], "%Y-%m-%d").strftime("%a %d %b")
-        tip = f"{when}: {format_minutes(minutes)} focus"
-        if d["sessions"]:
-            tip += f" ({plural(int(d['sessions']), 'session')})"
-        tip += f", {plural(actions, 'study action')}"
-        cells.append(f'<span class="{classes}" title="{esc(tip)}">{int(d["day"][-2:])}</span>')
     short = datetime.strptime(month + "-01", "%Y-%m-%d").strftime("%b")
     st.html(
-        f'<div class="sna-cal">{"".join(cells)}</div>'
         '<div class="sna-cal-key">Less <i style="background:#ECE9D2"></i>'
         '<i style="background:#D3D3A6"></i><i style="background:#A3A766"></i>'
-        '<i style="background:#6B6F32"></i> More focus · dot = studied</div>'
+        '<i style="background:#6B6F32"></i> More · • studied</div>'
         '<div class="sna-cal-sum">'
         f"<div><b>{esc(format_minutes(int(cal['today_minutes'])))}</b><small>today</small></div>"
         f"<div><b>{esc(format_minutes(int(cal['week_minutes'])))}</b><small>this week</small>"
@@ -1243,6 +1344,8 @@ def calendar_panel(token: str) -> None:
         f"<div><b>{esc(format_minutes(int(cal['month_minutes'])))}</b><small>in {esc(short)}"
         "</small></div></div>"
     )
+    if picked:
+        day_card(token, f"{month}-{int(picked):02d}")
 
 
 # --------------------------------------------------------------------------- sidebar
