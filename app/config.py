@@ -80,7 +80,11 @@ class Settings(BaseSettings):
 
     # --- Gemini embeddings (separate free-tier quota from generation) ---
     notes_max_output_tokens: int = Field(
-        default=3000, ge=256, le=8192, description="Length cap for generated study notes."
+        default=12000,
+        ge=256,
+        le=32768,
+        description="Most output for one set of study notes. The real cap scales with the "
+        "document: about 220 tokens per page, at least 2500, never more than this.",
     )
     read_image_pages: bool = Field(
         default=True,

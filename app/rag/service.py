@@ -126,6 +126,21 @@ def about_other_documents(result: RetrievalResult, focus: Sequence[str], thresho
     return not any(r.chunk.doc_id in focus and (r.score or 0.0) >= threshold for r in scored)
 
 
+NOTES_TOKENS_PER_PAGE = 220
+NOTES_MIN_OUTPUT_TOKENS = 2500
+
+
+def notes_output_tokens(pages: int, input_tokens: int, ceiling: int) -> int:
+    """Output cap for study notes: grows with the document so long PDFs get full notes.
+
+    About ``NOTES_TOKENS_PER_PAGE`` per page, at least ``NOTES_MIN_OUTPUT_TOKENS``, never
+    more than the input itself (notes are shorter than the text) or ``ceiling``.
+    """
+    wanted = max(NOTES_MIN_OUTPUT_TOKENS, pages * NOTES_TOKENS_PER_PAGE)
+    wanted = min(wanted, max(NOTES_MIN_OUTPUT_TOKENS, input_tokens))
+    return max(256, min(wanted, ceiling))
+
+
 def search_query(question: str, history: Sequence[tuple[str, str]]) -> str:
     """What to search for: a short follow-up ("and the second one?") carries no topic of its
     own, so the student's previous question is added to it."""
@@ -448,12 +463,21 @@ class RAGService:
             prompt = build_notes_prompt(
                 doc.filename, [(p, "\n".join(texts)) for p, texts in ordered], covered
             )
-            streamed = yield from self._stream_llm(
-                NOTES_SYSTEM_PROMPT, prompt, self.settings.notes_max_output_tokens
+            out_cap = notes_output_tokens(
+                len(ordered), spent, self.settings.notes_max_output_tokens
             )
+            streamed = yield from self._stream_llm(NOTES_SYSTEM_PROMPT, prompt, out_cap)
             if streamed is None:
                 return
             notes, usage, finish = streamed
+            if finish == "MAX_TOKENS":
+                tail = (
+                    "\n\n---\n*These notes reached their length limit, so the last pages "
+                    "may be covered only briefly. Ask about a specific topic for more detail.*"
+                )
+                yield {"type": "delta", "text": tail}
+                notes += tail
+                log.warning("notes_truncated", max_output_tokens=out_cap, pages=covered)
             if finish in (None, "STOP", "MAX_TOKENS"):
                 self.cache.set(key, notes, {"status": "answered", "sources": []})
             log.info("notes_done", pages=covered, truncated=info["truncated"])

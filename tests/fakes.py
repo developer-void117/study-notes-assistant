@@ -149,6 +149,9 @@ class _Models:
         for i, piece in enumerate(pieces):
             if isinstance(piece, BaseException):
                 raise piece
+            if isinstance(piece, FakeResponse):  # full control, e.g. finish="MAX_TOKENS"
+                yield piece
+                continue
             last = i == len(pieces) - 1
             yield FakeResponse(piece, "STOP" if last else None, _Usage() if last else None)
 

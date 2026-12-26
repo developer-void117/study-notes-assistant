@@ -12,7 +12,9 @@ import pytest
 from app.config import Settings
 from app.ingestion.indexing import BackgroundIndexer
 from app.llm.limiter import DailyRequestCounter
-from tests.fakes import FakeEmbedder, FakeGenAI
+from app.rag.prompt import NOTES_SYSTEM_PROMPT
+from app.rag.service import NOTES_MIN_OUTPUT_TOKENS, notes_output_tokens
+from tests.fakes import FakeEmbedder, FakeGenAI, FakeResponse, _Usage
 from tests.pdf_utils import make_pdf
 from tests.test_api import HEADERS, make_client
 from ui.api_client import ApiError
@@ -72,7 +74,7 @@ def _notes_events(client, doc_id: str) -> list[dict]:  # type: ignore[no-untyped
 
 def test_notes_cover_the_whole_document_and_are_cached(tmp_path: Path) -> None:
     fake = FakeGenAI("# OS notes\n\n## Key concepts\n- **Semaphore** (p. 1)")
-    client, container, _ = make_client(tmp_path, fake=fake)
+    client, _, _ = make_client(tmp_path, fake=fake)
     doc_id = client.post(
         "/ingest", files={"file": ("os.pdf", make_pdf(PAGES), "application/pdf")}, headers=HEADERS
     ).json()["doc_id"]
@@ -86,7 +88,7 @@ def test_notes_cover_the_whole_document_and_are_cached(tmp_path: Path) -> None:
     assert fake.calls == 1
     prompt = fake.last_prompt or ""
     assert '<page n="1">' in prompt and '<page n="2">' in prompt  # every page, in order
-    assert fake.last_config.max_output_tokens == container.settings.notes_max_output_tokens
+    assert fake.last_config.max_output_tokens == NOTES_MIN_OUTPUT_TOKENS  # 2 short pages
 
     again = _notes_events(client, doc_id)
     assert again[-1]["cached"] is True and fake.calls == 1  # second time is free
@@ -193,3 +195,32 @@ def test_local_backend_notes_and_delete(tmp_path: Path) -> None:
     with pytest.raises(ApiError) as err:
         backend.delete_document(token, doc_id)
     assert err.value.status == 404
+
+
+def test_notes_length_scales_with_the_document() -> None:
+    """BUG-043: a 55-page PDF got the same 3000-token notes as a 2-page one."""
+    assert notes_output_tokens(2, 400, 12000) == NOTES_MIN_OUTPUT_TOKENS
+    assert notes_output_tokens(30, 40_000, 12000) == 30 * 220
+    assert notes_output_tokens(55, 60_000, 12000) == 12000  # capped by the setting
+    assert notes_output_tokens(40, 3000, 12000) == 3000  # never longer than the text itself
+    assert notes_output_tokens(55, 60_000, 300) == 300
+
+
+def test_notes_prompt_asks_for_full_coverage() -> None:
+    """BUG-043: "be concise" made the AI stop after the first few topics."""
+    rules = NOTES_SYSTEM_PROMPT
+    assert "COVER THE WHOLE DOCUMENT" in rules and "last pages" in rules
+    assert "table" in rules and "EXACTLY" in rules and "Common mistakes" in rules
+    assert "Be concise: notes for revising, not a copy" not in rules
+
+
+def test_notes_cut_at_the_length_limit_say_so(tmp_path: Path) -> None:
+    fake = FakeGenAI([FakeResponse("# Notes\n- **Links** (p. 1)", "MAX_TOKENS", _Usage())])
+    client, _, _ = make_client(tmp_path, fake=fake)
+    doc_id = client.post(
+        "/ingest", files={"file": ("os.pdf", make_pdf(PAGES), "application/pdf")}, headers=HEADERS
+    ).json()["doc_id"]
+    text = "".join(e["text"] for e in _notes_events(client, doc_id) if e["type"] == "delta")
+    assert "Links" in text and "length limit" in text
+    again = "".join(e["text"] for e in _notes_events(client, doc_id) if e["type"] == "delta")
+    assert again == text  # the cached copy keeps the warning

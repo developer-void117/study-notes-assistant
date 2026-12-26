@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-043: Study notes for a 55-page PDF covered only the first few topics
+- Date: 2026-12-26
+- Stage: LLM
+- Symptom: notes for "Important SC Concepts.pdf" (55 pages) listed links, built-ins, whitespace and 5 commands, and skipped the OPPE procedure, scripting, AWK exercises and pitfalls, tmux and 9 of 10 SSH errors.
+- Error: none; output ~2,000 characters for 55 pages.
+- Root cause: notes had a fixed 3,000-token output cap whatever the length, and the prompt said "Be concise: notes for revising, not a copy of the text" with no rule to cover every section, so the model summarised the start and stopped.
+- Fix: the output cap now scales with the document (~220 tokens per page, 2,500 minimum, never above the text itself, `NOTES_MAX_OUTPUT_TOKENS` default 12,000); notes prompt v3 requires covering every topic in order, tables for comparisons, commands copied exactly, a mistakes section and 5-12 review questions; notes cut at the limit now say so. `notes-v3` invalidates the old cached notes (app/rag/service.py, app/rag/prompt.py, app/config.py).
+- Regression test: tests/test_notes_and_delete.py::test_notes_length_scales_with_the_document, ::test_notes_prompt_asks_for_full_coverage, ::test_notes_cut_at_the_length_limit_say_so
+- Lesson: size output limits to the input; a "be concise" instruction on a long document reads as "summarise the beginning".
+
 ## BUG-042: UI tests failed once real Google credentials were in the local secrets file (fix for BUG-037 incomplete)
 - Date: 2026-12-26
 - Stage: tests
