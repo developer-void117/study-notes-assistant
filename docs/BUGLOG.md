@@ -27,6 +27,24 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-037: No Google button, and a half-filled secrets file would have shown a broken one
+- Date: 2026-12-26
+- Stage: UI / tests
+- Symptom: The user couldn't find "Continue with Google". It was hidden on purpose (no
+  `.streamlit/secrets.toml` yet). But a file copied from the example with its placeholders
+  would have shown the button, and clicking it would fail at Google. Once a local
+  secrets.toml existed, `test_google_button_only_when_configured` also failed.
+- Error: `assert any(b.label == "Continue with Google" for b in at.button)` → `assert False`
+- Root cause: `google_enabled()` only checked that values were present, not that they were
+  real. Streamlit's AppTest also reads the developer's own `.streamlit/secrets.toml`, which
+  put the placeholder client id into `GOOGLE_CLIENT_ID` before the test's secrets applied.
+- Fix: `google_enabled()` requires a `*.apps.googleusercontent.com` client id, a client
+  secret that isn't a `your-` placeholder, and a cookie secret of 32+ characters (ui/streamlit_app.py).
+  The Google UI tests clear `GOOGLE_CLIENT_ID` first.
+- Regression test: tests/test_ui.py::test_google_button_hidden_while_placeholders_remain
+- Lesson: "configured" means "filled in with real-looking values", not "key present"; UI
+  tests must not depend on files in the developer's checkout.
+
 ## BUG-036: "Show me all the coding questions" listed 2 of the 5 questions
 - Date: 2026-12-26
 - Stage: retrieval

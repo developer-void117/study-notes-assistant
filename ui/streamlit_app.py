@@ -74,11 +74,17 @@ def load_hosted_secrets() -> int:
 
 def google_enabled() -> bool:
     """True when Sign in with Google is fully configured ([auth] + [auth.google] secrets)."""
-    if not settings.google_client_id:
-        return False
+    client_id = settings.google_client_id or ""
+    if not client_id.endswith(".apps.googleusercontent.com") or client_id.startswith("your-"):
+        return False  # unset or still the example placeholder: no half-working button
     try:
         auth = st.secrets["auth"]
-        return bool(auth.get("redirect_uri") and auth.get("cookie_secret") and auth.get("google"))
+        google = auth.get("google") or {}
+        secret = str(google.get("client_secret") or "")
+        if not secret or secret.startswith("your-"):
+            return False
+        cookie = str(auth.get("cookie_secret") or "")
+        return bool(auth.get("redirect_uri")) and len(cookie) >= 32
     except (KeyError, FileNotFoundError, AttributeError):
         return False
 

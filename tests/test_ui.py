@@ -262,6 +262,7 @@ def test_google_button_only_when_configured(
 
     at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
     assert not any(b.label == "Continue with Google" for b in at.button)  # no dead button
+    os.environ.pop("GOOGLE_CLIENT_ID", None)  # a developer's own secrets.toml may have set it
 
     at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data"))
     at.secrets["auth"] = {
@@ -279,6 +280,32 @@ def test_google_button_only_when_configured(
         assert not at.exception
         assert any(b.label == "Continue with Google" for b in at.button)
         assert [t.label for t in at.tabs] == ["Sign in", "Create account"]  # passwords still work
+    finally:
+        os.environ.pop("GOOGLE_CLIENT_ID", None)
+
+
+def test_google_button_hidden_while_placeholders_remain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A secrets file copied from the example but not filled in shows no (broken) button."""
+    import os
+
+    os.environ.pop("GOOGLE_CLIENT_ID", None)
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data"))
+    at.secrets["auth"] = {
+        "redirect_uri": "http://localhost:8501/oauth2callback",
+        "cookie_secret": "x" * 43,
+        "expose_tokens": "id",
+        "google": {
+            "client_id": "your-client-id.apps.googleusercontent.com",
+            "client_secret": "your-client-secret",
+            "server_metadata_url": "https://accounts.google.com/.well-known/openid-configuration",
+        },
+    }
+    try:
+        at.run()
+        assert not at.exception
+        assert not any(b.label == "Continue with Google" for b in at.button)
     finally:
         os.environ.pop("GOOGLE_CLIENT_ID", None)
 
