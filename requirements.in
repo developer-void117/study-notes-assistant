@@ -20,6 +20,9 @@ google-genai
 
 # Accounts: Argon2id password hashing (OWASP first choice)
 argon2-cffi
+# Study notes download as PDF (ui/notes_pdf.py)
+reportlab
+markdown-it-py
 # Sign in with Google: Streamlit's OIDC login, and verifying Google ID tokens on the server
 Authlib
 joserfc
