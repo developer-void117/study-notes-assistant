@@ -167,7 +167,8 @@ img, video, iframe { max-width: 100%; height: auto; }
 .sna-empty b { font-size: 1.05rem; } .sna-empty p { opacity: .75; margin: .3rem 0 0; }
 
 /* Study streak */
-.sna-streak { display: grid; grid-template-columns: 1fr auto; gap: 1rem; align-items: center;
+.sna-streak { display: grid; grid-template-columns: 1fr auto; align-items: center;
+  grid-template-areas: "head ring" "week ring"; column-gap: 1rem;
   background: linear-gradient(135deg, #F5E9D6 0%, #EBDCC1 100%);
   border: 1px solid #E2CFAE; border-radius: 18px; padding: 1.05rem 1.15rem; margin: .2rem 0 1rem; }
 .sna-streak-top { display: flex; align-items: baseline; gap: .55rem; flex-wrap: wrap; }
@@ -175,7 +176,9 @@ img, video, iframe { max-width: 100%; height: auto; }
   line-height: 1; color: var(--sna-brown); }
 .sna-streak-label { font-weight: 600; }
 .sna-streak-sub { font-size: .8rem; opacity: .75; margin-top: .2rem; }
-.sna-week { display: flex; gap: .35rem; margin-top: .75rem; flex-wrap: wrap; }
+.sna-streak-head { grid-area: head; min-width: 0; }
+.sna-streak .sna-ring { grid-area: ring; }
+.sna-week { grid-area: week; display: flex; gap: .35rem; margin-top: .75rem; flex-wrap: wrap; }
 .sna-day { display: grid; justify-items: center; gap: .2rem; font-size: .68rem; opacity: .85; }
 .sna-day i { font-style: normal; display: grid; place-items: center; width: 28px; height: 28px;
   border-radius: 50%; font-size: .72rem; font-weight: 600; background: rgba(255,255,255,.65);
@@ -292,6 +295,18 @@ img, video, iframe { max-width: 100%; height: auto; }
 @container (max-width: 640px) {
   .sna-steps { grid-template-columns: 1fr; }
 }
+/* Narrow: the ring stays beside the streak number (smaller), and the week strip spans the
+   full width with the seven days spread evenly, instead of the ring dropping below. */
+@container (max-width: 560px) {
+  .sna-streak { grid-template-areas: "head ring" "week week"; padding: .95rem 1rem; }
+  .sna-streak-num { font-size: 1.8rem; }
+  .sna-week { display: grid; grid-template-columns: repeat(7, 1fr); gap: .2rem; }
+  .sna-day i { width: 30px; height: 30px; }
+  .sna-streak .sna-ring { width: 72px; height: 72px; }
+  .sna-streak .sna-ring div { width: 56px; height: 56px; }
+  .sna-streak .sna-ring b { font-size: 1rem; }
+  .sna-streak .sna-ring small { font-size: .56rem; }
+}
 @container (min-width: 641px) {
   .sna-steps { grid-template-columns: repeat(3, 1fr); }
 }
@@ -313,8 +328,6 @@ img, video, iframe { max-width: 100%; height: auto; }
   .sna-hero p { font-size: .86rem; }
   [data-testid="stChatMessage"] { padding: 0.5rem 0.25rem; }
   .st-key-auth, .st-key-login { margin-top: 2vh; }
-  .sna-streak { grid-template-columns: 1fr; }
-  .sna-ring { justify-self: start; }
 }
 
 /* Comfortable tap targets on touch screens. */
@@ -655,15 +668,24 @@ def streak_card(stats: dict[str, Any]) -> None:
     )
     done, goal = int(stats["today"]["done"]), max(1, int(stats["today"]["goal"]))
     percent = min(100, round(100 * done / goal))
+    # Past the goal "15/5" read like an error: show the count and that the goal is met.
+    if done >= goal:
+        centre = f"<b>{done}</b><small>goal met &#10003;</small>"
+    else:
+        centre = f"<b>{done}/{goal}</b><small>today&rsquo;s goal</small>"
+    tip = (
+        f"{done} study {'action' if done == 1 else 'actions'} today (questions, notes, uploads "
+        f"and quizzes). Daily goal: {goal}. Change it in Profile."
+    )
     st.html(
-        '<div class="sna-streak"><div>'
+        '<div class="sna-streak"><div class="sna-streak-head">'
         '<div class="sna-streak-top">'
         f'<span class="sna-streak-num">{current}</span>'
         f'<span class="sna-streak-label">day streak 🔥</span></div>'
-        f'<div class="sna-streak-sub">{esc(sub)}</div>'
+        f'<div class="sna-streak-sub">{esc(sub)}</div></div>'
+        f'<div class="sna-ring" style="--p:{percent}" title="{esc(tip)}"><div><span>'
+        f"{centre}</span></div></div>"
         f'<div class="sna-week">{days}</div></div>'
-        f'<div class="sna-ring" style="--p:{percent}"><div><span><b>{done}/{goal}</b>'
-        "<small>today&rsquo;s goal</small></span></div></div></div>"
     )
 
 
