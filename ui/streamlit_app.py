@@ -269,6 +269,42 @@ img, video, iframe { max-width: 100%; height: auto; }
 .sna-or::before, .sna-or::after { content: ""; flex: 1; height: 1px; background: var(--sna-line); }
 .sna-perks { display: grid; gap: .3rem; font-size: .82rem; opacity: .8; margin: .4rem 0 0; }
 
+/* Sidebar rows (a document and its menu; guest Sign up / Sign out) stay on one line at
+   every width: Streamlit stacks columns below 640px, which pushed each menu onto its own
+   row. The sidebar never scrolls sideways (a swipe could hide its left edge). */
+[data-testid="stSidebarContent"] { overflow-x: hidden; }
+[class*="st-key-docrow_"] [data-testid="stHorizontalBlock"],
+.st-key-side_actions [data-testid="stHorizontalBlock"] {
+  flex-wrap: nowrap !important; gap: .5rem; align-items: center;
+}
+[class*="st-key-docrow_"] [data-testid="stColumn"],
+.st-key-side_actions [data-testid="stColumn"] {
+  min-width: 0 !important; width: auto !important; flex: 1 1 0 !important;
+}
+[class*="st-key-docrow_"] [data-testid="stColumn"]:last-child { flex: 0 0 auto !important; }
+[class*="st-key-docrow_"] [data-testid="stColumn"]:last-child button {
+  width: auto !important; min-width: 40px;
+}
+
+/* Main area: lay out by the space the content really has (the sidebar takes 300px on
+   tablets), so the three steps are one row or one column, never 2 + 1. */
+[data-testid="stMainBlockContainer"] { container-type: inline-size; }
+@container (max-width: 640px) {
+  .sna-steps { grid-template-columns: 1fr; }
+}
+@container (min-width: 641px) {
+  .sna-steps { grid-template-columns: repeat(3, 1fr); }
+}
+
+/* Quick-start chips: each as wide as its file name, wrapping onto new lines as needed. */
+.st-key-quickstart { flex-direction: row !important; flex-wrap: wrap; gap: .5rem !important; }
+.st-key-quickstart > div { width: auto !important; max-width: 100%; flex: 0 1 auto; }
+.st-key-quickstart button { max-width: 100%; text-align: left; }
+.st-key-quickstart button p { white-space: normal; }
+
+/* Pop-up messages sit above the message box instead of over the page title. */
+[data-testid="stToastContainer"] { top: auto !important; bottom: 7rem !important; }
+
 /* Phones and small tablets. */
 @media (max-width: 640px) {
   /* Keep the top padding: Streamlit's header is fixed and would cover the title (BUG-009). */
@@ -276,7 +312,6 @@ img, video, iframe { max-width: 100%; height: auto; }
   .sna-hero h1 { font-size: 1.3rem; } .sna-hero img { display: none; }  /* logo is in the top bar */
   .sna-hero p { font-size: .86rem; }
   [data-testid="stChatMessage"] { padding: 0.5rem 0.25rem; }
-  [data-testid="stSidebar"] button { width: 100%; }
   .st-key-auth, .st-key-login { margin-top: 2vh; }
   .sna-streak { grid-template-columns: 1fr; }
   .sna-ring { justify-self: start; }
@@ -820,13 +855,12 @@ def welcome(docs: list[dict[str, Any]], me: dict[str, Any] | None) -> None:
         "</div>"
     )
     st.caption("Quick start: study notes for a recent document")
-    cols = st.columns(min(len(docs), 3))
-    for i, doc in enumerate(docs[:3]):
-        if cols[i].button(
+    quick = st.container(key="quickstart")
+    for doc in docs[:3]:
+        if quick.button(
             str(doc["filename"]),
             icon=":material/edit_note:",
             key=f"quick_{doc['doc_id']}",
-            use_container_width=True,
             help="Make study notes for this document",
         ):
             st.session_state.pending = {
@@ -912,6 +946,11 @@ def _delete_now(doc_id: str, filename: str) -> None:
 def document_row(doc: dict[str, Any]) -> None:
     """One library entry with a menu: make notes, quiz, delete."""
     doc_id = str(doc["doc_id"])
+    with st.container(key=f"docrow_{doc_id[:16]}"):
+        _document_row(doc, doc_id)
+
+
+def _document_row(doc: dict[str, Any], doc_id: str) -> None:
     info, menu = st.columns([6, 1], vertical_alignment="center")
     info.html(
         f'<div class="sna-doc"><div class="ic">PDF</div><div class="sna-doc-name">'
@@ -1027,14 +1066,17 @@ def user_card(me: dict[str, Any] | None) -> None:
     if choice and choice != current:
         st.session_state.view = choice.lower()
         st.rerun()
-    left, right = st.columns(2)
-    if user["is_guest"] and left.button(
-        "Sign up", icon=":material/person_add:", key="side_signup", width="stretch"
-    ):
-        st.session_state.view = "auth"
-        st.session_state.auth_mode = "Create account"
-        st.rerun()
-    target = right if user["is_guest"] else left
+    if user["is_guest"]:
+        with st.container(key="side_actions"):
+            left, target = st.columns(2)
+            if left.button(
+                "Sign up", icon=":material/person_add:", key="side_signup", width="stretch"
+            ):
+                st.session_state.view = "auth"
+                st.session_state.auth_mode = "Create account"
+                st.rerun()
+    else:
+        target = st.container()
     if target.button("Sign out", icon=":material/logout:", key="side_signout", width="stretch"):
         sign_out()
 

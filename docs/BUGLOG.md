@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-045: On phones each library file's ⋮ menu dropped onto its own row, and the sidebar could be swiped sideways
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: on a narrow screen every document in the sidebar showed its name, then a lone ⋮ button on the next row; the sidebar's left edge could end up cut off ("ibrary", "nswers"). On tablets the three step cards wrapped 2 + 1, quick-start buttons cut file names ("mlp week 4.p..."), Sign out was narrower than New chat, and the welcome pop-up covered the page title.
+- Error: none (layout).
+- Root cause: Streamlit stacks `st.columns` below 640px viewport width, including inside the 300px sidebar, and the stacked columns could overflow it horizontally. The step grid used `auto-fit` on the viewport, not on the space left beside the sidebar. Quick-start used three equal columns with single-line buttons.
+- Fix: document rows and the guest action row live in keyed containers whose columns never wrap (name flexes, ⋮ keeps its size); the sidebar hides horizontal overflow; the step grid uses a container query (1 or 3 columns); quick-start buttons are wrapping chips sized to their names; Sign out is full width; pop-ups sit above the message box (ui/streamlit_app.py). Checked with screenshots at 360, 412, 820 and 1366px against a throwaway data folder.
+- Regression test: none automated, because AppTest does not run CSS; verified with Playwright screenshots on a throwaway `DATA_DIR` (BUG-027 rule).
+- Lesson: check every screen at phone, tablet and desktop widths after layout changes; Streamlit columns inside the sidebar need explicit no-wrap styling.
+
 ## BUG-044: Notes for an 18-page PDF stopped at "Summary of Meta Characters" (fix for BUG-043 incomplete)
 - Date: 2026-12-26
 - Stage: LLM
