@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-054: Keyword search got slower for everyone as more people used the app
+- Date: 2026-12-26
+- Stage: retrieval
+- Symptom: Found while reviewing multi-user speed: every question scored the chunks of every user's PDFs, and any single upload made the next search rebuild the whole index from the database, blocking other users' searches meanwhile.
+- Error: none (performance)
+- Root cause: `BM25Index` kept one index over the whole corpus and only filtered to the user's documents after scoring all of it; its cache key was the global document generation.
+- Fix: `app/retrieval/bm25.py` builds a small index per library (the user's documents), cached (LRU, 256 libraries) and rebuilt only for that library; new `DocumentRegistry.chunks_for_documents` loads just those chunks. The all-users index is kept for the CLI and eval. Postgres pool raised from 5 to 10 connections (`app/db.py`).
+- Regression test: `tests/test_retrieval.py::test_library_search_uses_a_small_per_library_index`
+- Lesson: In a multi-tenant app, size work by the tenant, not the whole dataset; check what one user's action costs everyone else.
+
 ## BUG-053: Page numbers like "(p. 6)" showed up across the app
 - Date: 2026-12-26
 - Stage: UI

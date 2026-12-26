@@ -234,7 +234,9 @@ def _shared_pool(url: str) -> Any:
                 # No connection is held while idle, so Neon can scale to zero (5 min) and
                 # the free compute hours are only spent while someone uses the app.
                 min_size=0,
-                max_size=5,
+                # Several people can use the app at once, and background indexing
+                # holds a connection too; Neon's pooler accepts far more than this.
+                max_size=10,
                 timeout=30,
                 max_idle=120,
                 # Ping only connections that sat idle (Neon may have scaled to zero since):
@@ -248,7 +250,7 @@ def _shared_pool(url: str) -> Any:
                 name="app",
             )
             _POOLS[url] = pool
-            log.info("postgres_pool_opened", max_size=5)
+            log.info("postgres_pool_opened", max_size=10)
         return pool
 
 

@@ -8,7 +8,7 @@ The database is the source of truth for *what* has been ingested:
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -150,6 +150,19 @@ class DocumentRegistry:
             rows = conn.execute(query, params).fetchall()
         for row in rows:
             yield Chunk(**dict(row))
+
+    def chunks_for_documents(self, doc_ids: Collection[str]) -> list[Chunk]:
+        """Stored chunks of the given documents, in document order (one user's library)."""
+        if not doc_ids:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                self.db.in_list(
+                    "SELECT * FROM chunks WHERE {in} ORDER BY doc_id, chunk_index", "doc_id"
+                ),
+                (self.db.list_param(sorted(doc_ids)),),
+            ).fetchall()
+        return [Chunk(**dict(row)) for row in rows]
 
     def get_chunks(self, chunk_ids: Sequence[str]) -> dict[str, Chunk]:
         """Look up chunks by id; unknown ids are silently absent from the result.

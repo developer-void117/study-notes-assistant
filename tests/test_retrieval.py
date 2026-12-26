@@ -114,6 +114,23 @@ def test_bm25_rebuilds_only_when_generation_changes(registry: DocumentRegistry) 
     assert index._bm25 is not first_bm25
 
 
+def test_library_search_uses_a_small_per_library_index(registry: DocumentRegistry) -> None:
+    """Multi-user speed: one user's search never builds or scores other users' chunks."""
+    a, c = "a" * 64, "c" * 64
+    add_doc(registry, "a", ["semaphores and monitors", "paging and frames"])
+    add_doc(registry, "b", ["semaphores in another user's notes"])
+    index = BM25Index(registry)
+    assert [cid for cid, _ in index.search("semaphores", 5, doc_ids={a})] == ["a-0"]
+    assert index._bm25 is None  # the all-users index was never built
+    cached = index._libraries[frozenset({a})]
+    index.search("paging", 5, doc_ids={a})
+    assert index._libraries[frozenset({a})] is cached  # reused, not rebuilt
+    add_doc(registry, "c", ["semaphores again"])  # someone uploads: libraries refresh
+    found = {cid for cid, _ in index.search("semaphores", 5, doc_ids={a, c})}
+    assert found == {"a-0", "c-0"}
+    assert index.search("semaphores", 5, doc_ids=set()) == []
+
+
 # --------------------------------------------------------------------------- hybrid + rerank
 def test_hybrid_fuses_and_attaches_chunks(registry: DocumentRegistry) -> None:
     add_doc(registry, "a", ["one", "two", "three"])
