@@ -8,7 +8,7 @@ the chunks, so a restart of the (ephemeral) host loses nothing.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 from app.config import Settings
 from app.db import Database, fill_identifier
@@ -25,6 +25,10 @@ _SQL = {
     "upsert": "INSERT INTO {table} (chunk_id, embedding) VALUES (?, ?::vector) "
     "ON CONFLICT (chunk_id) DO UPDATE SET embedding = excluded.embedding",
     "search": "SELECT chunk_id, 1 - (embedding <=> ?::vector) AS similarity FROM {table} "
+    "ORDER BY embedding <=> ?::vector LIMIT ?",
+    # One user's library: only chunks of their documents (exact scan over a small set).
+    "search_in": "SELECT chunk_id, 1 - (embedding <=> ?::vector) AS similarity FROM {table} "
+    "WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE {{in}}) "
     "ORDER BY embedding <=> ?::vector LIMIT ?",
     "similarities": "SELECT chunk_id, 1 - (embedding <=> ?::vector) FROM {table} WHERE {{in}}",
     "present": "SELECT chunk_id FROM {table} WHERE {{in}}",
@@ -83,13 +87,20 @@ class PgVectorStore(BaseVectorStore):
         with self.db.connect() as conn:
             return {row[0] for row in conn.execute(self._sql["all_ids"]).fetchall()}
 
-    def search(self, query: str, k: int) -> list[tuple[str, float]]:
+    def search(
+        self, query: str, k: int, doc_ids: Collection[str] | None = None
+    ) -> list[tuple[str, float]]:
         """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""
-        if self.count() == 0:
+        if self.count() == 0 or (doc_ids is not None and not doc_ids):
             return []
         q = vector_literal(self.embed_query(query))
         with self.db.connect() as conn:
-            rows = conn.execute(self._sql["search"], (q, q, int(k))).fetchall()
+            if doc_ids is None:
+                rows = conn.execute(self._sql["search"], (q, q, int(k))).fetchall()
+            else:
+                sql = self.db.in_list(self._sql["search_in"], "doc_id")
+                params = (q, self.db.list_param(sorted(doc_ids)), q, int(k))
+                rows = conn.execute(sql, params).fetchall()
         return [(row[0], float(row[1])) for row in rows]
 
     def similarities(self, query: str, chunk_ids: Sequence[str]) -> dict[str, float]:

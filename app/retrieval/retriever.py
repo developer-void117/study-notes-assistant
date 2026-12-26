@@ -8,6 +8,8 @@ answers "Not found in your notes" without calling the LLM.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from app.config import Settings
@@ -59,10 +61,16 @@ class Retriever:
         self.vector_store = vector_store
         self.cache: TTLCache[RetrievalResult] = cache or TTLCache(maxsize=256, ttl_seconds=3600)
 
-    def search(self, query: str) -> RetrievalResult:
-        """Return the top chunks for ``query``."""
+    def search(self, query: str, doc_ids: Collection[str] | None = None) -> RetrievalResult:
+        """Return the top chunks for ``query`` (only from ``doc_ids`` if given)."""
+        scope = (
+            None
+            if doc_ids is None
+            else hashlib.sha256("\n".join(sorted(doc_ids)).encode("utf-8")).hexdigest()
+        )
         key = (
             normalize_query(query),
+            scope,
             self.hybrid.registry.generation(),
             getattr(self.vector_store, "version", 0),
         )
@@ -71,7 +79,7 @@ class Retriever:
             log.info("retrieval_cache_hit")
             return cached
         s = self.settings
-        candidates = self.hybrid.retrieve(query, s.retrieval_top_k)
+        candidates = self.hybrid.retrieve(query, s.retrieval_top_k, doc_ids)
         top = candidates[: s.context_top_k]
         sims = self.vector_store.similarities(query, [c.chunk.chunk_id for c in top])
         ranked = [

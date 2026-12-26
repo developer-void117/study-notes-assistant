@@ -9,7 +9,7 @@ appears in. It uses only ranks, so the incompatible score scales of BM25
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Protocol
 
 from app.ingestion.registry import DocumentRegistry
@@ -22,8 +22,10 @@ log = get_logger(__name__)
 class Searcher(Protocol):
     """Anything returning ranked ``(chunk_id, score)`` pairs."""
 
-    def search(self, query: str, k: int) -> list[tuple[str, float]]:
-        """Return up to ``k`` results, best first."""
+    def search(
+        self, query: str, k: int, doc_ids: Collection[str] | None = None
+    ) -> list[tuple[str, float]]:
+        """Return up to ``k`` results, best first (only from ``doc_ids`` if given)."""
         ...
 
 
@@ -63,10 +65,17 @@ class HybridRetriever:
         self.registry = registry
         self.rrf_k = rrf_k
 
-    def retrieve(self, query: str, top_k: int) -> list[Candidate]:
-        """Return up to ``top_k`` fused candidates with their chunks attached."""
-        vector_ids = [cid for cid, _ in self.vector.search(query, top_k)]
-        bm25_ids = [cid for cid, _ in self.keyword.search(query, top_k)]
+    def retrieve(
+        self, query: str, top_k: int, doc_ids: Collection[str] | None = None
+    ) -> list[Candidate]:
+        """Return up to ``top_k`` fused candidates with their chunks attached.
+
+        ``doc_ids`` restricts both searches to one user's library (None: everything).
+        """
+        if doc_ids is not None and not doc_ids:
+            return []  # an empty library: nothing to search, no embedding request
+        vector_ids = [cid for cid, _ in self.vector.search(query, top_k, doc_ids)]
+        bm25_ids = [cid for cid, _ in self.keyword.search(query, top_k, doc_ids)]
         fused = reciprocal_rank_fusion([vector_ids, bm25_ids], k=self.rrf_k)[:top_k]
         chunks = self.registry.get_chunks([cid for cid, _ in fused])
         vector_rank = {cid: i for i, cid in enumerate(vector_ids, start=1)}

@@ -162,7 +162,7 @@ def test_neutralize_handles_spacing_and_case() -> None:
 class _FailingRetriever:
     """Retrieval fails because the question embedding hit Gemini's daily embedding quota."""
 
-    def search(self, query: str):  # type: ignore[no-untyped-def]
+    def search(self, query: str, doc_ids=None):  # type: ignore[no-untyped-def]
         from app.llm.base import LLMQuotaExhaustedError
 
         raise LLMQuotaExhaustedError("Daily limit reached (embeddings), resets at 1:30 PM IST")

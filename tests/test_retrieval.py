@@ -38,7 +38,7 @@ class FixedSearcher:
         self.ids = ids
         self.calls = 0
 
-    def search(self, query: str, k: int) -> list[tuple[str, float]]:
+    def search(self, query: str, k: int, doc_ids=None) -> list[tuple[str, float]]:  # type: ignore[no-untyped-def]
         self.calls += 1
         return [(cid, 1.0 / (i + 1)) for i, cid in enumerate(self.ids[:k])]
 

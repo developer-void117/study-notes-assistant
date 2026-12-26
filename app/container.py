@@ -7,14 +7,18 @@ per request.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 
+from app.accounts import AccountService, Principal
 from app.config import Settings
 from app.db import Database
 from app.ingestion.indexing import BackgroundIndexer
-from app.ingestion.pipeline import IngestionPipeline
+from app.ingestion.loader import sanitize_filename
+from app.ingestion.pipeline import IngestionPipeline, IngestResult
 from app.ingestion.registry import DocumentRegistry
 from app.llm.base import LLMClient, LLMError
 from app.llm.cache import AnswerCache
@@ -29,6 +33,7 @@ from app.retrieval.retriever import Retriever
 from app.retrieval.vector_store import BaseVectorStore, VectorStore
 
 log = get_logger(__name__)
+_ACTIVE = ("queued", "indexing", "paused")  # indexing jobs still in progress
 
 
 @dataclass
@@ -36,6 +41,7 @@ class Container:
     """Lazily constructed application services."""
 
     settings: Settings
+    _last_purge: float = field(default=0.0, repr=False)
 
     # ------------------------------------------------------------------ storage
     @cached_property
@@ -56,6 +62,12 @@ class Container:
     def registry(self) -> DocumentRegistry:
         """Document + chunk registry."""
         return DocumentRegistry(self._db(self.settings.sqlite_path))
+
+    @cached_property
+    def accounts(self) -> AccountService:
+        """Users, guests, sessions, per-user libraries and study activity (same database)."""
+        registry = self.registry  # its tables first: user_documents references documents
+        return AccountService(registry.db, self.settings)
 
     @cached_property
     def vector_store(self) -> BaseVectorStore:
@@ -159,6 +171,86 @@ class Container:
         (self.settings.upload_dir / record.stored_name).unlink(missing_ok=True)
         log.info("document_deleted", doc_id=doc_id[:12], chunks=len(chunk_ids))
         return True
+
+    # ------------------------------------------------------------------ per-user operations
+    def purge_expired(self, min_interval: float = 3600.0) -> None:
+        """Delete expired guests (and PDFs only they had) at most once per ``min_interval``."""
+        now = time.monotonic()
+        if self._last_purge and now - self._last_purge < min_interval:
+            return
+        self._last_purge = now
+        try:
+            for doc_id in self.accounts.purge():
+                self.delete_document(doc_id)
+        except Exception:  # housekeeping must never break a request
+            log.exception("purge_failed")
+
+    def user_ingest(self, principal: Principal, data: bytes, filename: str) -> IngestResult:
+        """Add a PDF to this user's library.
+
+        Content already in the app (any user) is linked at once: no re-processing and no
+        AI quota. The result says "skipped" only if the user already had it.
+        """
+        self.accounts.check_upload_allowed(principal)
+        result = self.background_pipeline.ingest_bytes(data, filename)
+        # The user's own (sanitised) name, even when another user uploaded it first.
+        result = replace(result, filename=sanitize_filename(filename))
+        added = self.accounts.link(principal, result.doc_id, result.filename)
+        if added:
+            self.accounts.record_activity(principal, "uploads")
+            if result.status == "skipped":  # new to this user, even if not to the app
+                result = replace(
+                    result,
+                    status="ingested",
+                    indexing=any(
+                        j.get("doc_id") == result.doc_id and j.get("state") in _ACTIVE
+                        for j in self.indexer.status()
+                    ),
+                )
+        return result
+
+    def user_delete(self, principal: Principal, doc_id: str) -> bool:
+        """Remove a document from this user's library; delete it for good if no one has it."""
+        if not self.accounts.unlink(principal, doc_id):
+            return False
+        if self.accounts.owner_count(doc_id) == 0:
+            self.delete_document(doc_id)
+        return True
+
+    def user_delete_account(self, principal: Principal, password: str | None) -> None:
+        """Delete the account and every PDF that no other user has."""
+        for doc_id in self.accounts.delete_account(principal, password):
+            self.delete_document(doc_id)
+
+    def user_ask(self, principal: Principal, question: str) -> Iterator[dict[str, object]]:
+        """Answer events, searching only this user's library."""
+        self.accounts.record_activity(principal, "questions")
+        return self.rag.stream_answer(question, doc_ids=self.accounts.doc_ids(principal))
+
+    def user_notes(self, principal: Principal, doc_id: str) -> Iterator[dict[str, object]]:
+        """Study notes for one of this user's documents (others look like "not found")."""
+        if not self.accounts.owns(principal, doc_id):
+            return iter(
+                [
+                    {
+                        "type": "error",
+                        "code": "unknown_document",
+                        "message": "That document is no longer in your library.",
+                    }
+                ]
+            )
+        self.accounts.record_activity(principal, "notes")
+        return self.rag.stream_notes(doc_id)
+
+    def user_indexing(self, principal: Principal) -> dict[str, object]:
+        """Background-indexing progress for this user's documents only."""
+        names = {d["doc_id"]: d["filename"] for d in self.accounts.documents(principal)}
+        jobs = [
+            {**j, "filename": names[j["doc_id"]]}  # their own name for a shared PDF
+            for j in self.indexer.status()
+            if j.get("doc_id") in names
+        ]
+        return {"busy": any(j.get("state") in _ACTIVE for j in jobs), "jobs": jobs}
 
     # ------------------------------------------------------------------ LLM / RAG
     @cached_property

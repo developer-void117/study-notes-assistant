@@ -182,7 +182,7 @@ class FakeRetriever:
         self.result = RetrievalResult(chunks, chunks[0].score if chunks else None)
         self.calls = 0
 
-    def search(self, query: str) -> RetrievalResult:
+    def search(self, query: str, doc_ids: object = None) -> RetrievalResult:
         self.calls += 1
         return self.result
 

@@ -29,10 +29,11 @@ def test_sends_api_key_and_end_user_ip_and_parses_ndjson() -> None:
         body = "\n".join(json.dumps(x) for x in lines) + "\n"
         return httpx.Response(200, text=body, headers={"content-type": "application/x-ndjson"})
 
-    events = list(client_for(handler).ask_stream("q", end_user_ip="203.0.113.9"))
+    events = list(client_for(handler).ask_stream("tok", "q", end_user_ip="203.0.113.9"))
     assert [e["type"] for e in events] == ["sources", "delta"]
     assert seen["x-api-key"] == FAKE_KEY
     assert seen["x-end-user-ip"] == "203.0.113.9"
+    assert seen["authorization"] == "Bearer tok"
 
 
 def test_429_becomes_friendly_message_with_retry_after() -> None:
@@ -40,7 +41,7 @@ def test_429_becomes_friendly_message_with_retry_after() -> None:
         return httpx.Response(429, json={"detail": "Too many"}, headers={"Retry-After": "42"})
 
     with pytest.raises(ApiError) as err:
-        list(client_for(handler).ask_stream("q"))
+        list(client_for(handler).ask_stream("tok", "q"))
     assert err.value.status == 429 and err.value.retry_after == 42
     assert "wait 42 seconds" in str(err.value)
 
@@ -52,7 +53,7 @@ def test_daily_limit_message_is_passed_through() -> None:
         return httpx.Response(429, json={"answer": msg}, headers={"Retry-After": "3600"})
 
     with pytest.raises(ApiError, match="Daily limit reached"):
-        list(client_for(handler).ask_stream("q"))
+        list(client_for(handler).ask_stream("tok", "q"))
 
 
 @pytest.mark.parametrize(
@@ -74,7 +75,19 @@ def test_error_mapping(status: int, body: dict, expected: str) -> None:
         return httpx.Response(status, json=body)
 
     with pytest.raises(ApiError, match=expected):
-        client_for(handler).ingest("a.pdf", b"%PDF-")
+        client_for(handler).ingest("tok", "a.pdf", b"%PDF-")
+
+
+def test_session_errors_are_passed_through_not_blamed_on_the_app_key() -> None:
+    """A 401 with code "session" means the user's sign-in ended, not a wrong APP_API_KEY."""
+    msg = "Your session has ended. Please sign in again."
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"detail": msg, "code": "session"})
+
+    with pytest.raises(ApiError, match="session has ended") as err:
+        client_for(handler).documents("tok")
+    assert err.value.status == 401
 
 
 def test_unreachable_api() -> None:
@@ -140,7 +153,44 @@ def test_embedded_mode_runs_without_an_api(monkeypatch: pytest.MonkeyPatch, tmp_
     at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
     assert not at.exception
     assert not any("not reachable" in e.value for e in at.error)
-    assert at.chat_input  # the page is usable
+    assert not at.chat_input  # the sign-in screen comes first
+    assert [t.label for t in at.tabs] == ["Sign in", "Create account"]
+
+
+def test_guest_can_start_and_sees_the_prompt_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    next(b for b in at.button if b.label == "Continue as guest").click().run()
+    assert not at.exception
+    assert at.session_state["token"]
+    assert at.chat_input  # now the chat is usable
+    assert any("2 of 2 left" in str(h.proto) for h in at.get("html"))
+
+
+def test_create_account_from_the_ui(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    at.text_input(key="su_name").input("Asha")
+    at.text_input(key="su_user").input("asha")
+    at.text_input(key="su_pass").input("a long enough passphrase")
+    at.text_input(key="su_confirm").input("a long enough passphrase")
+    next(b for b in at.button if b.label == "Create account").click().run()
+    assert not at.exception
+    assert at.session_state["token"]
+    assert at.chat_input
+    assert any("day streak" in str(h.proto) for h in at.get("html"))  # the streak card
+
+
+def test_mismatched_passwords_are_caught_before_any_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    at.text_input(key="su_user").input("asha")
+    at.text_input(key="su_pass").input("a long enough passphrase")
+    at.text_input(key="su_confirm").input("something else entirely")
+    next(b for b in at.button if b.label == "Create account").click().run()
+    assert "token" not in at.session_state
+    assert any("don't match" in e.value for e in at.error)
 
 
 def test_hosted_secrets_reach_the_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,8 +225,18 @@ def test_delete_needs_checkbox_and_confirm_not_one_click(
     registry.add_document(
         DocumentRecord(doc_id, "lecture.pdf", "x.pdf", 3, 0, "2026-12-26T00:00:00+00:00"), []
     )
-    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(data)).run()
+    from app.accounts.service import AccountService
+    from app.config import get_settings
+
+    monkeypatch.setenv("DATA_DIR", str(data))
+    get_settings.cache_clear()
+    accounts = AccountService(registry.db, get_settings())
+    user, token = accounts.register("deleter", "a long enough passphrase", None, "127.0.0.1")
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(data))
+    at.session_state["token"] = token
+    at.run()
     assert not at.exception
+    assert accounts.owns(user, doc_id)  # the first account adopted the ownerless document
 
     widget(at.button, f"d_{doc_id}").click().run()  # the menu's Delete only opens the dialog
     assert not at.exception

@@ -1,4 +1,8 @@
-"""FastAPI application: POST /ingest, POST /ask, GET /usage, GET /documents, GET /health.
+"""FastAPI application: accounts (/auth/*, /me), per-user /ingest, /ask, /notes, /documents.
+
+Every data endpoint needs the app's X-API-Key (the UI's) AND a user session
+(``Authorization: Bearer <token>`` from /auth/login, /auth/register or /auth/guest), and
+works only on that user's library.
 
 Run:  uvicorn app.api.main:create_app --factory --port 8000
 """
@@ -20,15 +24,21 @@ from slowapi.errors import RateLimitExceeded
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.ratelimit import build_limiter, rate_limit_handler
+from app.accounts import AccountError, Principal
+from app.api.ratelimit import build_limiter, client_key, rate_limit_handler
 from app.api.schemas import (
     DOC_ID_PATTERN,
     AskRequest,
     AskResponse,
+    DeleteAccountRequest,
     DocumentOut,
     HealthResponse,
     IngestResponse,
+    LoginRequest,
     NotesRequest,
+    PasswordChange,
+    ProfileUpdate,
+    RegisterRequest,
     SourceOut,
     UsageResponse,
 )
@@ -101,6 +111,127 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     _register_error_handlers(app)
     auth = [Depends(require_api_key)]
 
+    def end_user_ip(request: Request) -> str | None:
+        """The browser's IP as the rate limiter sees it (None if unknown)."""
+        key = client_key(request)
+        return None if key in ("", "unknown") else key
+
+    async def current_user(request: Request) -> Principal:
+        """The signed-in user or guest for this request (401 if the session is invalid)."""
+        token = bearer(request)
+        principal = await run_in_threadpool(container.accounts.authenticate, token)
+        if principal is None:
+            raise AccountError(401, "Your session has ended. Please sign in again.")
+        request.state.token = token
+        return principal
+
+    def session_payload(principal: Principal, token: str) -> dict[str, Any]:
+        return {"token": token, "user": principal.public()}
+
+    def bearer(request: Request) -> str | None:
+        header = request.headers.get("Authorization", "")
+        return header[7:].strip() if header[:7].lower() == "bearer " else None
+
+    # ------------------------------------------------------------------ accounts
+    @app.post("/auth/register", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def register(request: Request, body: RegisterRequest) -> dict[str, Any]:
+        """Create an account (Argon2id password hash) and return a session token."""
+        principal, token = await run_in_threadpool(
+            container.accounts.register,
+            body.username,
+            body.password,
+            body.display_name,
+            end_user_ip(request),
+        )
+        # Signing up from a guest session keeps the guest's PDF.
+        await run_in_threadpool(container.accounts.adopt_guest, principal, bearer(request))
+        return session_payload(principal, token)
+
+    @app.post("/auth/login", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def login(request: Request, body: LoginRequest) -> dict[str, Any]:
+        """Sign in. Wrong username and wrong password give the same answer."""
+        principal, token = await run_in_threadpool(
+            container.accounts.login, body.username, body.password, end_user_ip(request)
+        )
+        await run_in_threadpool(container.accounts.adopt_guest, principal, bearer(request))
+        return session_payload(principal, token)
+
+    @app.post("/auth/guest", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def guest(request: Request) -> dict[str, Any]:
+        """A guest session with a few free prompts; deleted after ``GUEST_TTL_HOURS``."""
+        await run_in_threadpool(container.purge_expired)
+        principal, token = await run_in_threadpool(
+            container.accounts.start_guest, end_user_ip(request)
+        )
+        return session_payload(principal, token)
+
+    @app.post("/auth/logout", dependencies=auth, tags=["accounts"])
+    async def logout(request: Request, user: Principal = Depends(current_user)) -> dict[str, bool]:  # noqa: B008
+        """End this session (a guest's data is deleted at once)."""
+        if user.is_guest:
+            await run_in_threadpool(container.user_delete_account, user, None)
+        await run_in_threadpool(container.accounts.logout, request.state.token)
+        return {"ok": True}
+
+    @app.get("/me", dependencies=auth, tags=["accounts"])
+    async def me(request: Request, user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """Profile, study streak and (for guests) the prompts left."""
+        accounts = container.accounts
+        stats = None if user.is_guest else await run_in_threadpool(accounts.stats, user)
+        left = await run_in_threadpool(accounts.guest_prompts_left, user, end_user_ip(request))
+        return {
+            "user": user.public(),
+            "stats": stats,
+            "guest_prompts_left": left,
+            "guest_prompt_limit": settings.guest_prompt_limit,
+        }
+
+    @app.patch("/me", dependencies=auth, tags=["accounts"])
+    async def update_me(
+        body: ProfileUpdate,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Change display name, timezone or daily goal."""
+        updated = await run_in_threadpool(
+            container.accounts.update_profile,
+            user,
+            body.display_name,
+            body.timezone,
+            body.daily_goal,
+        )
+        return updated.public()
+
+    @app.post("/me/password", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def change_password(
+        request: Request,
+        body: PasswordChange,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, bool]:
+        """Change the password; every other session is signed out."""
+        await run_in_threadpool(
+            container.accounts.change_password,
+            user,
+            body.current_password,
+            body.new_password,
+            request.state.token,
+        )
+        return {"ok": True}
+
+    @app.post("/me/delete", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def delete_me(
+        request: Request,
+        body: DeleteAccountRequest,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, bool]:
+        """Delete the account, its library links, streak and every PDF only it had."""
+        await run_in_threadpool(container.user_delete_account, user, body.password)
+        return {"deleted": True}
+
     # ------------------------------------------------------------------ routes
     @app.get("/health", response_model=HealthResponse, tags=["meta"])
     async def health() -> HealthResponse:
@@ -109,34 +240,41 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     @app.post("/ingest", response_model=IngestResponse, dependencies=auth, tags=["notes"])
     @limiter.limit(lambda: settings.ingest_rate_limit)
-    async def ingest(request: Request, file: UploadFile = File(...)) -> IngestResponse:  # noqa: B008
-        """Upload one PDF. Unchanged files (same content hash) are skipped."""
+    async def ingest(
+        request: Request,
+        file: UploadFile = File(...),  # noqa: B008
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> IngestResponse:
+        """Upload one PDF to your library. A PDF you already have is skipped."""
         data = await file.read(settings.max_upload_bytes + 1)
         if len(data) > settings.max_upload_bytes:
             raise FileTooLargeError(f"File is larger than {settings.max_upload_mb} MB.")
         filename = file.filename or "document.pdf"
         async with request.app.state.ingest_lock:
-            result = await run_in_threadpool(
-                container.background_pipeline.ingest_bytes, data, filename
-            )
+            result = await run_in_threadpool(container.user_ingest, user, data, filename)
         return IngestResponse(**result.__dict__)
 
     @app.get("/indexing", dependencies=auth, tags=["notes"])
-    async def indexing() -> dict[str, Any]:
-        """Background vector-indexing progress (keyword search works meanwhile)."""
-        return {"busy": container.indexer.busy(), "jobs": container.indexer.status()}
+    async def indexing(user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """Background vector-indexing progress for your PDFs (keyword search works meanwhile)."""
+        return await run_in_threadpool(container.user_indexing, user)
 
     @app.post("/ask", dependencies=auth, tags=["notes"], response_model=None)
     @limiter.limit(lambda: settings.ask_rate_limit)
-    async def ask(request: Request, body: AskRequest) -> Any:
-        """Answer a question from the notes. ``stream=true`` returns NDJSON events."""
+    async def ask(
+        request: Request,
+        body: AskRequest,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> Any:
+        """Answer a question from your notes. ``stream=true`` returns NDJSON events."""
+        await run_in_threadpool(container.accounts.consume_guest_prompt, user, end_user_ip(request))
         if body.stream:
             return StreamingResponse(
-                _safe_stream(container, body.question),
+                _safe_events(lambda: container.user_ask(user, body.question)),
                 media_type=NDJSON,
                 headers={"X-Accel-Buffering": "no"},  # nginx/caddy: do not buffer the stream
             )
-        result = await run_in_threadpool(container.rag.answer, body.question)
+        result = await run_in_threadpool(_collect_answer, container, user, body.question)
         payload = AskResponse(
             answer=result.answer,
             status=result.status,
@@ -156,21 +294,30 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     @app.post("/notes", dependencies=auth, tags=["notes"], response_model=None)
     @limiter.limit(lambda: settings.ask_rate_limit)
-    async def notes(request: Request, body: NotesRequest) -> Any:
-        """Study notes for one whole document, streamed as NDJSON (one answer request)."""
+    async def notes(
+        request: Request,
+        body: NotesRequest,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> Any:
+        """Study notes for one of your documents, streamed as NDJSON (one answer request)."""
+        await run_in_threadpool(container.accounts.consume_guest_prompt, user, end_user_ip(request))
         return StreamingResponse(
-            _safe_events(lambda: container.rag.stream_notes(body.doc_id)),
+            _safe_events(lambda: container.user_notes(user, body.doc_id)),
             media_type=NDJSON,
             headers={"X-Accel-Buffering": "no"},
         )
 
     @app.delete("/documents/{doc_id}", dependencies=auth, tags=["notes"])
     @limiter.limit(lambda: settings.ingest_rate_limit)
-    async def delete_document(request: Request, doc_id: str) -> dict[str, bool]:
-        """Delete a document: its chunks, vectors, indexing job and stored PDF."""
+    async def delete_document(
+        request: Request,
+        doc_id: str,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, bool]:
+        """Remove a document from your library (deleted for good once no one has it)."""
         if not re.fullmatch(DOC_ID_PATTERN, doc_id):
             raise HTTPException(status_code=404, detail="Document not found.")
-        deleted = await run_in_threadpool(container.delete_document, doc_id)
+        deleted = await run_in_threadpool(container.user_delete, user, doc_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Document not found.")
         return {"deleted": True}
@@ -182,19 +329,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         return UsageResponse(**payload)  # type: ignore[arg-type]
 
     @app.get("/documents", response_model=list[DocumentOut], dependencies=auth, tags=["notes"])
-    async def documents() -> list[DocumentOut]:
-        """Documents ingested so far, newest first."""
-        docs = await run_in_threadpool(container.registry.list_documents)
-        return [
-            DocumentOut(
-                doc_id=d.doc_id,
-                filename=d.filename,
-                num_pages=d.num_pages,
-                num_chunks=d.num_chunks,
-                ingested_at=d.ingested_at,
-            )
-            for d in docs
-        ]
+    async def documents(user: Principal = Depends(current_user)) -> list[DocumentOut]:  # noqa: B008
+        """Your documents, newest first."""
+        docs = await run_in_threadpool(container.accounts.documents, user)
+        return [DocumentOut(**d) for d in docs]
 
     return app
 
@@ -216,9 +354,11 @@ def _retry_after(container: Container, code: str | None, retry_after: float | No
     return max(1, int(retry_after or 30))
 
 
-def _safe_stream(container: Container, question: str) -> Iterator[bytes]:
-    """NDJSON answer lines for a question."""
-    return _safe_events(lambda: container.rag.stream_answer(question))
+def _collect_answer(container: Container, user: Principal, question: str) -> Any:
+    """Non-streaming /ask: the same answer, collected from the user-scoped stream."""
+    container.accounts.record_activity(user, "questions")
+    doc_ids = container.accounts.doc_ids(user)
+    return container.rag.answer(question, doc_ids=doc_ids)
 
 
 def _safe_events(events: Callable[[], Iterator[dict[str, Any]]]) -> Iterator[bytes]:
@@ -235,6 +375,17 @@ def _safe_events(events: Callable[[], Iterator[dict[str, Any]]]) -> Iterator[byt
 def _register_error_handlers(app: FastAPI) -> None:
     """Generic messages to clients; full details only in server logs."""
     app.add_exception_handler(RateLimitExceeded, rate_limit_handler)  # type: ignore[arg-type]
+
+    @app.exception_handler(AccountError)
+    async def account_error(_: Request, exc: AccountError) -> JSONResponse:
+        # Messages are written for users; "code" tells the client to show them as-is.
+        code = "session" if exc.status == 401 else "account"
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": exc.message, "code": code},
+            headers=headers,
+        )
 
     @app.exception_handler(IngestionError)
     async def ingestion_error(_: Request, exc: IngestionError) -> JSONResponse:

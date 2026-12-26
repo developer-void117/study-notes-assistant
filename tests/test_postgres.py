@@ -191,3 +191,55 @@ def test_container_uses_postgres_end_to_end(pg_settings: Settings) -> None:
     assert fresh.pipeline.ingest_bytes(pdf, "notes.pdf").status == "skipped"
     payload = fresh.usage_payload()
     assert payload["embed_requests_used"] == 0 and payload["requests_used"] == 0
+
+
+# --------------------------------------------------------------------------- accounts
+def test_accounts_guests_streak_and_scoped_search_on_postgres(
+    db: Database, pg_settings: Settings
+) -> None:
+    """The accounts SQL (users, sessions, links, activity, auth events) on Postgres."""
+    import time
+
+    from app.accounts import AccountError, AccountService
+
+    registry = DocumentRegistry(db)
+    add_doc(registry, "a", ["Paging divides memory into fixed-size frames."])
+    add_doc(registry, "b", ["Photosynthesis happens in chloroplasts."])
+    now = [time.time()]
+    accounts = AccountService(registry.db, pg_settings, clock=lambda: now[0])
+
+    user, token = accounts.register("Asha", "a long enough passphrase", "Asha", "203.0.113.5")
+    assert accounts.authenticate(token) == user
+    assert set(accounts.doc_ids(user)) == {"a" * 64, "b" * 64}  # first account adopts legacy docs
+    with pytest.raises(AccountError):
+        accounts.register("asha", "another long passphrase", None, "203.0.113.5")
+    for _ in range(pg_settings.login_max_failures):
+        with pytest.raises(AccountError):
+            accounts.login("asha", "wrong password!!", "203.0.113.5")
+    with pytest.raises(AccountError) as locked:
+        accounts.login("asha", "a long enough passphrase", "203.0.113.5")
+    assert locked.value.status == 429
+
+    guest, guest_token = accounts.start_guest("203.0.113.9")
+    assert accounts.link(guest, "b" * 64, "plants.pdf")
+    accounts.consume_guest_prompt(guest, "203.0.113.9")
+    assert accounts.guest_prompts_left(guest) == pg_settings.guest_prompt_limit - 1
+    accounts.record_activity(user, "questions")
+    accounts.record_activity(user, "notes")
+    stats = accounts.stats(user)
+    assert stats["current_streak"] == 1 and stats["today"]["done"] == 2
+
+    assert accounts.unlink(user, "b" * 64)
+    assert accounts.doc_ids(user) == ["a" * 64]
+    store = PgVectorStore(pg_settings, db, embedder=FakeEmbedder(dim=DIM))
+    store.sync_from_registry(registry)
+    hits = store.search("chloroplasts", 5, doc_ids=accounts.doc_ids(user))
+    assert [h[0] for h in hits] == ["a-0"]  # only this user's library
+    assert store.search("chloroplasts", 5, doc_ids=[]) == []
+
+    second, _ = accounts.register("ben", "yet another passphrase", None, "203.0.113.6")
+    assert accounts.adopt_guest(second, guest_token) == 1
+    assert [d["filename"] for d in accounts.documents(second)] == ["plants.pdf"]
+    now[0] += 3 * 24 * 3600
+    accounts.purge()  # old auth events and expired sessions go; must not fail on Postgres
+    assert accounts.authenticate(token) is None

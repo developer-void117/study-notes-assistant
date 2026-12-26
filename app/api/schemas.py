@@ -126,3 +126,50 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok"] = "ok"
     version: str
+
+
+# --------------------------------------------------------------------------- accounts
+class RegisterRequest(BaseModel):
+    """POST /auth/register body (password rules are checked by the account service)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    display_name: str | None = Field(default=None, max_length=80)
+
+
+class LoginRequest(BaseModel):
+    """POST /auth/login body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ProfileUpdate(BaseModel):
+    """PATCH /me body: any subset of the editable fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(default=None, max_length=80)
+    timezone: str | None = Field(default=None, max_length=64)
+    daily_goal: int | None = Field(default=None, ge=1, le=50)
+
+
+class PasswordChange(BaseModel):
+    """POST /me/password body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=1, max_length=256)
+
+
+class DeleteAccountRequest(BaseModel):
+    """POST /me/delete body (accounts confirm their password; guests send none)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    password: str | None = Field(default=None, max_length=256)

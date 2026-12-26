@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Protocol
 
 from app.config import Settings
@@ -125,8 +125,13 @@ class BaseVectorStore:
     def _known_ids(self) -> set[str]:
         raise NotImplementedError
 
-    def search(self, query: str, k: int) -> list[tuple[str, float]]:
-        """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""
+    def search(
+        self, query: str, k: int, doc_ids: Collection[str] | None = None
+    ) -> list[tuple[str, float]]:
+        """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first.
+
+        ``doc_ids`` limits the search to those documents (one user's library).
+        """
         raise NotImplementedError
 
     def similarities(self, query: str, chunk_ids: Sequence[str]) -> dict[str, float]:
@@ -189,14 +194,18 @@ class VectorStore(BaseVectorStore):
         for start in range(0, len(chunk_ids), _UPSERT_BATCH):
             self._collection.delete(ids=chunk_ids[start : start + _UPSERT_BATCH])
 
-    def search(self, query: str, k: int) -> list[tuple[str, float]]:
+    def search(
+        self, query: str, k: int, doc_ids: Collection[str] | None = None
+    ) -> list[tuple[str, float]]:
         """Return up to ``k`` ``(chunk_id, cosine_similarity)`` pairs, best first."""
         total = self.count()
-        if total == 0:
+        if total == 0 or (doc_ids is not None and not doc_ids):
             return []
+        where = {"doc_id": {"$in": sorted(doc_ids)}} if doc_ids is not None else None
         result = self._collection.query(
             query_embeddings=[self.embed_query(query)],  # type: ignore[arg-type]
             n_results=min(k, total),
+            where=where,  # type: ignore[arg-type]
             include=["distances"],
         )
         ids = result["ids"][0]

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterator
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -134,11 +134,20 @@ class RAGService:
                 del self._inflight[key]
 
     # ------------------------------------------------------------------ streaming
-    def stream_answer(self, question: str) -> Iterator[Event]:
-        """Yield answer events for ``question`` (see module docstring)."""
+    def stream_answer(
+        self, question: str, doc_ids: Collection[str] | None = None
+    ) -> Iterator[Event]:
+        """Yield answer events for ``question`` (see module docstring).
+
+        ``doc_ids`` limits the search to one user's library; None searches everything
+        (CLI and eval).
+        """
         started = time.perf_counter()
         try:
-            result = self.retriever.search(question)  # embeds the question via Gemini
+            if doc_ids is None:
+                result = self.retriever.search(question)  # embeds the question via Gemini
+            else:
+                result = self.retriever.search(question, doc_ids=doc_ids)
         except LLMError as exc:
             yield self._error(exc)
             return
@@ -359,11 +368,11 @@ class RAGService:
         }
 
     # ------------------------------------------------------------------ non-streaming
-    def answer(self, question: str) -> AnswerResult:
+    def answer(self, question: str, doc_ids: Collection[str] | None = None) -> AnswerResult:
         """Collect :meth:`stream_answer` into one result."""
         parts: list[str] = []
         result = AnswerResult(answer="", status="error")
-        for event in self.stream_answer(question):
+        for event in self.stream_answer(question, doc_ids):
             kind = event["type"]
             if kind == "delta":
                 parts.append(event["text"])

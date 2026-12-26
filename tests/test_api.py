@@ -23,6 +23,7 @@ from tests.pdf_utils import make_pdf
 
 API_KEY = "test-app-key-0123456789abcdef"
 HEADERS = {"X-API-Key": API_KEY}
+TEST_PASSWORD = "correct horse battery staple"  # fake, for tests only
 CHUNKS = [ranked("A context switch saves process state in the PCB.", page=2)]
 
 
@@ -72,7 +73,11 @@ def make_client(
         lambda: GeminiClient(settings, guard, sdk_client=fake),
         registry=container.registry,
     )
-    return TestClient(create_app(settings, container)), container, fake
+    client = TestClient(create_app(settings, container))
+    # Data endpoints need a signed-in user: every request from this client carries one.
+    _, token = container.accounts.register("tester", TEST_PASSWORD)
+    client.headers["Authorization"] = f"Bearer {token}"
+    return client, container, fake
 
 
 @pytest.fixture

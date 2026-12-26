@@ -148,6 +148,24 @@ class Settings(BaseSettings):
     # --- API limits & validation ---
     ask_rate_limit: str = "10/minute;200/day"
     ingest_rate_limit: str = "5/minute;20/day"
+    auth_rate_limit: str = "10/minute;100/day"  # sign in, sign up, guest start (per IP)
+
+    # --- Accounts (users, guests, sessions, study streaks) ---
+    guest_prompt_limit: int = Field(
+        default=2, ge=0, le=50, description="AI prompts (questions or notes) per guest session."
+    )
+    guest_prompts_per_ip_day: int = Field(
+        default=2, ge=0, le=1000, description="Guest prompts per visitor IP per 24 h."
+    )
+    guest_upload_limit: int = Field(default=1, ge=0, le=20, description="PDFs per guest.")
+    guest_ttl_hours: int = Field(
+        default=24, ge=1, le=720, description="Guest data is deleted after this."
+    )
+    session_ttl_hours: int = Field(default=168, ge=1, le=2160, description="Absolute lifetime.")
+    session_idle_hours: int = Field(default=12, ge=1, le=720, description="Idle timeout.")
+    login_max_failures: int = Field(default=5, ge=3, le=50)
+    login_lockout_minutes: int = Field(default=15, ge=1, le=1440)
+    registrations_per_ip_day: int = Field(default=5, ge=1, le=1000)
     max_upload_mb: int = Field(default=20, ge=1, le=200)
     max_pdf_pages: int = Field(default=300, ge=1)
     max_question_chars: int = Field(default=1000, ge=1)
@@ -187,7 +205,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_json: bool = False
 
-    @field_validator("gemini_thinking_budget", "database_url", mode="before")
+    @field_validator("gemini_thinking_budget", "database_url", "ui_password", mode="before")
     @classmethod
     def _empty_means_none(cls, value: object) -> object:
         """An empty value in .env (``GEMINI_THINKING_BUDGET=``) means "not set"."""

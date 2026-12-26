@@ -27,6 +27,36 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-034: An empty `UI_PASSWORD=` turned on a password screen with a blank password
+- Date: 2026-12-26
+- Stage: security
+- Symptom: starting the app with `UI_PASSWORD=` (empty) showed the private-workspace password screen, and an empty password unlocked it.
+- Error: none (wrong behaviour).
+- Root cause: pydantic turned the empty string into `SecretStr("")`, which is "not None", so the gate counted as configured. Empty values were treated as "not set" only for two other settings.
+- Fix: `ui_password` joins the `_empty_means_none` validator (app/config.py).
+- Regression test: tests/test_config.py::test_empty_ui_password_means_no_gate
+- Lesson: every optional secret needs the same "empty means unset" rule; a blank secret must never count as a configured one.
+
+## BUG-033: Changing a frozen `IngestResult` crashed uploads into a user's library
+- Date: 2026-12-26
+- Stage: API
+- Symptom: while adding per-user libraries, uploading a PDF that someone else had already uploaded raised an exception instead of adding it to the second user's library.
+- Error: `dataclasses.FrozenInstanceError: cannot assign to field 'status'`
+- Root cause: the container set `result.status = "ingested"` on the pipeline's result, which is a frozen dataclass.
+- Fix: build a new result with `dataclasses.replace(...)` (app/container.py, `user_ingest`).
+- Regression test: tests/test_accounts.py::test_each_user_sees_only_their_own_library
+- Lesson: treat result objects as immutable; use `replace` instead of assigning to fields.
+
+## BUG-032: A shared PDF showed the first uploader's file name to everyone
+- Date: 2026-12-26
+- Stage: API
+- Symptom: when two users uploaded the same PDF under different names, the second user's library and upload message showed the first user's file name.
+- Error: none (wrong output).
+- Root cause: documents are stored once per content hash, and the upload returned the stored document's name. The per-user link did not keep the user's own name.
+- Fix: the link table stores each user's own (sanitized) file name, and the upload result uses it (app/container.py, app/accounts/service.py).
+- Regression test: tests/test_accounts.py::test_each_user_sees_only_their_own_library
+- Lesson: when storage is shared but views are per user, every user-visible field must come from the per-user record. File names can also leak what other users uploaded.
+
 ## BUG-031: Study notes bolded whole definitions, so every bullet read as bold
 - Date: 2026-12-26
 - Stage: LLM

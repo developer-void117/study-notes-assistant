@@ -28,7 +28,8 @@ citations (file + page). Python 3.11.
 | Retrieval  | `app/retrieval/`    | Vectors (Chroma locally, pgvector in the cloud; Gemini embeddings) + BM25 → RRF fusion → similarity gate. |
 | LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |
 | RAG        | `app/rag/`          | prompt building + retrieve → gate → generate. |
-| API        | `app/api/`          | FastAPI, X-API-Key auth, slowapi rate limits. |
+| Accounts   | `app/accounts/`     | Users, guests (2 prompts), Argon2id passwords, hashed session tokens, per-user libraries (`user_documents`), study streak. Same database as everything else. |
+| API        | `app/api/`          | FastAPI, X-API-Key auth + `Authorization: Bearer` sessions, slowapi rate limits. |
 | UI         | `ui/streamlit_app.py` | Chat with + attachments, "make notes" intents (`ui/intents.py`), library with notes/delete. Talks to the API, or runs the pipeline in-process (`APP_MODE=embedded`, `ui/local_backend.py`, for Streamlit Community Cloud). User-facing text says "AI", never the provider name. |
 
 ## Rules of the road

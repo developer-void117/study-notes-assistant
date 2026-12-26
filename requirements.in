@@ -18,6 +18,9 @@ psycopg-pool
 # LLM: generation + embeddings
 google-genai
 
+# Accounts: Argon2id password hashing (OWASP first choice)
+argon2-cffi
+
 # API
 fastapi
 uvicorn[standard]

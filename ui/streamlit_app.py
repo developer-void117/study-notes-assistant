@@ -2,18 +2,21 @@
 
 Run:  streamlit run ui/streamlit_app.py
 
+- Accounts: sign in, create an account, or continue as a guest (a few free prompts).
+  Each user has a private library, a study streak and a profile page.
 - API mode: talks only to the FastAPI backend (X-API-Key added server-side, never sent to
   the browser). Embedded mode (APP_MODE=embedded, for Streamlit Community Cloud): runs the
   same pipeline in-process through ``ui.local_backend.LocalBackend``.
 - Streams answers with citation chips and source cards (file + page), live indexing
   progress, usage in the sidebar.
-- Responsive: works from small phones to wide desktop screens, light and dark themes.
-- Optional password gate (UI_PASSWORD) for public deployments.
+- Responsive: works from small phones to wide desktop screens.
+- Optional site password (UI_PASSWORD) in front of everything, for private deployments.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hmac
 import html
 import ipaddress
@@ -32,6 +35,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.accounts.passwords import MIN_PASSWORD  # noqa: E402
+from app.accounts.service import timezones  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from ui.api_client import ApiClient, ApiError  # noqa: E402
 from ui.intents import resolve_notes  # noqa: E402
@@ -76,11 +81,16 @@ st.set_page_config(
 )
 
 # --------------------------------------------------------------------------- styles
-# Colours are translucent or inherited, so every rule reads well in light AND dark themes.
+# Palette ("Study Hard"): brown #6B5646, sand #E3BE92, cream #DFD3B3, stone #C4BFBC,
+# olive #6B6F32, ink #363636. Theme colours live in .streamlit/config.toml.
 st.html(
     """
 <style>
-:root { --sna-accent: #6366F1; --sna-line: rgba(128,128,128,.22); }
+:root {
+  --sna-brown: #6B5646; --sna-brown-soft: #8A705C; --sna-sand: #E3BE92;
+  --sna-cream: #DFD3B3; --sna-stone: #C4BFBC; --sna-olive: #6B6F32; --sna-ink: #363636;
+  --sna-paper: #FFFDF8; --sna-line: #E4DAC6; --sna-wash: #F6EEDF;
+}
 
 /* Readable line length on desktop, more room on very wide screens. */
 [data-testid="stMainBlockContainer"] { max-width: 880px; padding-top: 4.5rem; }
@@ -98,78 +108,140 @@ img, video, iframe { max-width: 100%; height: auto; }
 /* Header */
 .sna-hero { display: flex; align-items: center; gap: .9rem; margin: .25rem 0 .35rem; }
 .sna-hero img { width: 46px; height: 46px; flex: none; border-radius: 12px;
-  box-shadow: 0 6px 18px rgba(99,102,241,.28); }
-.sna-hero h1 { font-size: 1.6rem; line-height: 1.2; margin: 0; padding: 0; }
-.sna-hero p { margin: .15rem 0 0; opacity: .72; font-size: .95rem; }
+  box-shadow: 0 6px 18px rgba(107,86,70,.25); }
+.sna-hero h1 { font-size: 1.65rem; line-height: 1.2; margin: 0; padding: 0; }
+.sna-hero p { margin: .15rem 0 0; opacity: .75; font-size: .95rem; }
 .sna-chips { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0 1.1rem; }
 .sna-chip { display: inline-flex; align-items: center; gap: .35rem; font-size: .78rem;
-  padding: .18rem .6rem; border: 1px solid var(--sna-line); border-radius: 999px;
-  opacity: .9; white-space: nowrap; }
-.sna-dot { width: 7px; height: 7px; border-radius: 50%; background: #22C55E; }
-.sna-dot.busy { background: #F59E0B; }
+  padding: .18rem .65rem; border: 1px solid var(--sna-line); border-radius: 999px;
+  background: var(--sna-paper); white-space: nowrap; }
+.sna-chip.warm { background: #F6E7D2; border-color: #E9CFA9; }
+.sna-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sna-olive); }
+.sna-dot.busy { background: #D2A26B; }
 
-/* Welcome cards */
+/* Cards */
+.sna-card { background: var(--sna-paper); border: 1px solid var(--sna-line);
+  border-radius: 16px; padding: 1rem 1.1rem; }
+
+/* Welcome steps */
 .sna-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: .75rem; margin: .4rem 0 1rem; }
 .sna-step { border: 1px solid var(--sna-line); border-radius: 14px; padding: .95rem 1rem;
-  background: rgba(99,102,241,.045); }
+  background: var(--sna-paper); }
 .sna-step .n { display: inline-grid; place-items: center; width: 24px; height: 24px;
-  border-radius: 8px; font-size: .78rem; font-weight: 700; color: #fff;
-  background: linear-gradient(135deg, #6366F1, #8B5CF6); margin-bottom: .5rem; }
+  border-radius: 8px; font-size: .78rem; font-weight: 700; color: #FBF3E6;
+  background: var(--sna-brown); margin-bottom: .5rem; }
 .sna-step > b { display: block; font-size: .95rem; margin-bottom: .2rem; }
-.sna-step span { font-size: .86rem; opacity: .75; line-height: 1.45; }
+.sna-step span { font-size: .86rem; opacity: .78; line-height: 1.45; }
 .sna-key { display: inline-grid; place-items: center; min-width: 1.35em; height: 1.35em;
-  padding: 0 .3em; border: 1px solid var(--sna-line); border-radius: 6px; font-weight: 700;
-  line-height: 1; vertical-align: .05em; }
+  padding: 0 .3em; border: 1px solid var(--sna-stone); border-radius: 6px; font-weight: 700;
+  line-height: 1; vertical-align: .05em; background: #fff; }
+.sna-empty { text-align: center; border: 1.5px dashed var(--sna-stone); border-radius: 16px;
+  padding: 1.6rem 1rem 1.1rem; margin: .5rem 0 .75rem; background: var(--sna-paper); }
+.sna-empty b { font-size: 1.05rem; } .sna-empty p { opacity: .75; margin: .3rem 0 0; }
+
+/* Study streak */
+.sna-streak { display: grid; grid-template-columns: 1fr auto; gap: 1rem; align-items: center;
+  background: linear-gradient(135deg, #F5E9D6 0%, #EBDCC1 100%);
+  border: 1px solid #E2CFAE; border-radius: 18px; padding: 1.05rem 1.15rem; margin: .2rem 0 1rem; }
+.sna-streak-top { display: flex; align-items: baseline; gap: .55rem; flex-wrap: wrap; }
+.sna-streak-num { font-family: Fraunces, Georgia, serif; font-size: 2.1rem; font-weight: 700;
+  line-height: 1; color: var(--sna-brown); }
+.sna-streak-label { font-weight: 600; }
+.sna-streak-sub { font-size: .8rem; opacity: .75; margin-top: .2rem; }
+.sna-week { display: flex; gap: .35rem; margin-top: .75rem; flex-wrap: wrap; }
+.sna-day { display: grid; justify-items: center; gap: .2rem; font-size: .68rem; opacity: .85; }
+.sna-day i { font-style: normal; display: grid; place-items: center; width: 28px; height: 28px;
+  border-radius: 50%; font-size: .72rem; font-weight: 600; background: rgba(255,255,255,.65);
+  border: 1px solid #DCCBAE; }
+.sna-day.on i { background: var(--sna-olive); color: #F7F3E6; border-color: var(--sna-olive); }
+.sna-day.today i { box-shadow: 0 0 0 2px var(--sna-brown); }
+.sna-day.future { opacity: .45; }
+.sna-ring { --p: 0; width: 86px; height: 86px; border-radius: 50%; display: grid;
+  place-items: center; background: conic-gradient(var(--sna-olive) calc(var(--p) * 1%),
+  rgba(255,255,255,.7) 0); }
+.sna-ring div { width: 66px; height: 66px; border-radius: 50%; background: #F6ECDC;
+  display: grid; place-items: center; text-align: center; line-height: 1.05; }
+.sna-ring b { font-family: Fraunces, Georgia, serif; font-size: 1.15rem; color: var(--sna-brown); }
+.sna-ring small { display: block; font-size: .62rem; opacity: .7; }
+
+/* Guest banner */
+.sna-guest { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap;
+  background: #F6E7D2; border: 1px solid #E9CFA9; border-radius: 14px;
+  padding: .75rem .95rem; margin: .2rem 0 .8rem; font-size: .9rem; }
+.sna-guest b { color: var(--sna-brown); }
+.sna-pill { display: inline-block; font-size: .74rem; font-weight: 600; padding: .1rem .55rem;
+  border-radius: 999px; background: var(--sna-brown); color: #FBF3E6; }
+
 /* Answers and notes: headings sized for a chat bubble, not a page. */
 [data-testid="stChatMessage"] h1 { font-size: 1.35rem; margin: .4rem 0 .5rem; }
 [data-testid="stChatMessage"] h2 { font-size: 1.15rem; margin: 1rem 0 .4rem; }
 [data-testid="stChatMessage"] h3 { font-size: 1.02rem; margin: .8rem 0 .3rem; }
 [data-testid="stChatMessage"] h4 { font-size: .95rem; }
-.sna-empty { text-align: center; border: 1.5px dashed var(--sna-line); border-radius: 16px;
-  padding: 1.6rem 1rem 1.1rem; margin: .5rem 0 .75rem; }
-.sna-empty b { font-size: 1.05rem; } .sna-empty p { opacity: .72; margin: .3rem 0 0; }
 
 /* Citations under an answer, and source cards */
 .sna-cites { display: flex; flex-wrap: wrap; gap: .35rem; margin: .35rem 0 .15rem; }
-.sna-cite { font-size: .76rem; padding: .12rem .55rem; border-radius: 999px;
-  background: rgba(99,102,241,.12); border: 1px solid rgba(99,102,241,.25); }
-.sna-src { border: 1px solid var(--sna-line); border-left: 3px solid var(--sna-accent);
-  border-radius: 10px; padding: .6rem .8rem; margin-bottom: .55rem;
-  background: rgba(99,102,241,.04); }
+.sna-cite { font-size: .76rem; padding: .12rem .6rem; border-radius: 999px;
+  background: rgba(227,190,146,.35); border: 1px solid rgba(107,86,70,.22); }
+.sna-src { border: 1px solid var(--sna-line); border-left: 3px solid var(--sna-olive);
+  border-radius: 10px; padding: .6rem .8rem; margin-bottom: .55rem; background: var(--sna-paper); }
 .sna-src-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem;
   font-size: .86rem; font-weight: 600; margin-bottom: .3rem; }
 .sna-num { display: inline-grid; place-items: center; min-width: 20px; height: 20px;
-  border-radius: 6px; font-size: .72rem; color: #fff; background: var(--sna-accent); }
+  border-radius: 6px; font-size: .72rem; color: #FBF3E6; background: var(--sna-brown); }
 .sna-page { font-weight: 500; font-size: .74rem; padding: .05rem .45rem; border-radius: 6px;
-  border: 1px solid var(--sna-line); opacity: .85; }
-.sna-snip { font-size: .86rem; line-height: 1.5; opacity: .8; }
+  border: 1px solid var(--sna-line); }
+.sna-snip { font-size: .86rem; line-height: 1.5; opacity: .82; }
 
 /* Sidebar */
 .sna-side-title { font-size: .72rem; font-weight: 700; letter-spacing: .08em;
   text-transform: uppercase; opacity: .6; margin: .35rem 0 .1rem; }
+.sna-user { display: flex; gap: .65rem; align-items: center; padding: .2rem 0 .6rem; }
+.sna-avatar { flex: none; width: 40px; height: 40px; border-radius: 50%; display: grid;
+  place-items: center; font-weight: 700; font-size: .9rem; color: #FBF3E6;
+  background: linear-gradient(135deg, var(--sna-brown-soft), var(--sna-brown)); }
+.sna-avatar.big { width: 64px; height: 64px; font-size: 1.3rem; }
+.sna-user b { display: block; font-size: .95rem; line-height: 1.2; }
+.sna-user small { display: block; font-size: .76rem; opacity: .7; }
 .sna-doc { display: flex; gap: .55rem; align-items: flex-start; padding: .45rem 0;
   border-bottom: 1px solid var(--sna-line); font-size: .86rem; }
 .sna-doc:last-child { border-bottom: 0; }
 .sna-doc .ic { flex: none; width: 26px; height: 30px; border-radius: 5px; font-size: .55rem;
-  font-weight: 700; display: grid; place-items: center; color: #fff; background: #EF4444; }
-.sna-doc small { display: block; opacity: .65; font-size: .76rem; }
+  font-weight: 700; display: grid; place-items: center; color: #FBF3E6;
+  background: var(--sna-brown); }
 .sna-doc-name { font-size: .86rem; line-height: 1.3; }
 .sna-doc-name small { display: block; opacity: .65; font-size: .74rem; }
 .sna-files { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .4rem; }
 .sna-file { display: inline-flex; align-items: center; gap: .35rem; font-size: .78rem;
-  padding: .2rem .55rem .2rem .25rem; border: 1px solid var(--sna-line); border-radius: 8px; }
-.sna-file b { font-size: .55rem; color: #fff; background: #EF4444; border-radius: 4px;
-  padding: .15rem .3rem; }
-.sna-foot { font-size: .74rem; opacity: .55; margin-top: .75rem; line-height: 1.45; }
+  padding: .2rem .55rem .2rem .25rem; border: 1px solid var(--sna-line); border-radius: 8px;
+  background: var(--sna-paper); }
+.sna-file b { font-size: .55rem; color: #FBF3E6; background: var(--sna-brown);
+  border-radius: 4px; padding: .15rem .3rem; }
+.sna-foot { font-size: .74rem; opacity: .6; margin-top: .75rem; line-height: 1.45; }
+
+/* Profile */
+.sna-profile-head { display: flex; gap: 1rem; align-items: center; margin: .2rem 0 1rem; }
+.sna-profile-head h2 { margin: 0; padding: 0; font-size: 1.5rem; }
+.sna-profile-head p { margin: .1rem 0 0; opacity: .7; font-size: .88rem; }
+.sna-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: .6rem; margin: .2rem 0 1rem; }
+.sna-stat { background: var(--sna-paper); border: 1px solid var(--sna-line);
+  border-radius: 14px; padding: .75rem .85rem; }
+.sna-stat b { font-family: Fraunces, Georgia, serif; display: block; font-size: 1.55rem;
+  color: var(--sna-brown); line-height: 1.1; }
+.sna-stat span { font-size: .78rem; opacity: .72; }
 
 /* Sign-in card */
-.st-key-login { max-width: 420px; margin: 9vh auto 0; }
-.sna-login-head { text-align: center; margin-bottom: .6rem; }
-.sna-login-head img { width: 54px; height: 54px; border-radius: 14px;
-  box-shadow: 0 8px 22px rgba(99,102,241,.3); }
-.sna-login-head h2 { font-size: 1.35rem; margin: .7rem 0 .2rem; padding: 0; }
-.sna-login-head p { opacity: .7; font-size: .9rem; margin: 0; }
+.st-key-auth, .st-key-login { max-width: 440px; margin: 6vh auto 0; }
+.sna-login-head { text-align: center; margin-bottom: .8rem; }
+.sna-login-head img { width: 56px; height: 56px; border-radius: 15px;
+  box-shadow: 0 8px 22px rgba(107,86,70,.28); }
+.sna-login-head h2 { font-size: 1.55rem; margin: .75rem 0 .2rem; padding: 0; }
+.sna-login-head p { opacity: .72; font-size: .92rem; margin: 0; }
+.sna-or { display: flex; align-items: center; gap: .6rem; margin: .9rem 0 .6rem;
+  font-size: .78rem; opacity: .6; }
+.sna-or::before, .sna-or::after { content: ""; flex: 1; height: 1px; background: var(--sna-line); }
+.sna-perks { display: grid; gap: .3rem; font-size: .82rem; opacity: .8; margin: .4rem 0 0; }
 
 /* Phones and small tablets. */
 @media (max-width: 640px) {
@@ -179,7 +251,9 @@ img, video, iframe { max-width: 100%; height: auto; }
   .sna-hero p { font-size: .86rem; }
   [data-testid="stChatMessage"] { padding: 0.5rem 0.25rem; }
   [data-testid="stSidebar"] button { width: 100%; }
-  .st-key-login { margin-top: 3vh; }
+  .st-key-auth, .st-key-login { margin-top: 2vh; }
+  .sna-streak { grid-template-columns: 1fr; }
+  .sna-ring { justify-self: start; }
 }
 
 /* Comfortable tap targets on touch screens. */
@@ -207,14 +281,20 @@ def get_client() -> ApiClient | LocalBackend:
 
 @st.cache_data(ttl=15, show_spinner=False)
 def cached_usage() -> dict[str, Any]:
-    """Usage changes after every question; a short TTL avoids an API call per rerun."""
+    """App-wide AI usage; a short TTL avoids an API call per rerun."""
     return get_client().usage()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def cached_documents() -> list[dict[str, Any]]:
-    """Document list; cleared explicitly after uploads."""
-    return get_client().documents()
+def cached_documents(token: str) -> list[dict[str, Any]]:
+    """This user's library; cleared explicitly after uploads and deletes."""
+    return get_client().documents(token)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_me(token: str, ip: str | None) -> dict[str, Any]:
+    """Profile, streak and guest prompts; cleared after every question or notes."""
+    return get_client().me(token, ip)
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -243,20 +323,72 @@ def end_user_ip() -> str | None:
 
 
 def esc(value: object) -> str:
-    """HTML-escape any value shown inside custom markup (file names, snippets)."""
+    """HTML-escape any value shown inside custom markup (names, file names, snippets)."""
     return html.escape(str(value), quote=True)
 
 
-def short_date(iso: str) -> str:
+def short_date(iso: str, fmt: str = "%b %d") -> str:
     """``2026-12-25T18:00:00+00:00`` -> ``Dec 25`` in the display timezone."""
     try:
         when = datetime.fromisoformat(iso).astimezone(ZoneInfo(settings.display_timezone))
     except (ValueError, KeyError):
         return ""
-    return when.strftime("%b %d").replace(" 0", " ")
+    return when.strftime(fmt).replace(" 0", " ")
 
 
-# --------------------------------------------------------------------------- password gate
+def plural(n: int, word: str) -> str:
+    """``1 file`` / ``3 files``."""
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def initials(name: str) -> str:
+    """Up to two initials for the avatar."""
+    parts = [p for p in name.replace("_", " ").replace(".", " ").split() if p]
+    letters = "".join(p[0] for p in parts[:2]) or "?"
+    return letters.upper()
+
+
+# --------------------------------------------------------------------------- session
+def current_token() -> str | None:
+    """This browser session's account token (kept only in server-side session state)."""
+    return st.session_state.get("token")
+
+
+def clear_user_caches() -> None:
+    """Forget cached per-user data (after sign-in, sign-out, uploads, questions)."""
+    cached_documents.clear()
+    cached_me.clear()
+    cached_usage.clear()
+
+
+def start_session(payload: dict[str, Any], welcome: str) -> None:
+    """Store a new session token and start fresh."""
+    for key in ("messages", "focus", "pending", "delete_request"):
+        st.session_state.pop(key, None)
+    st.session_state.token = payload["token"]
+    st.session_state.view = "chat"
+    st.session_state.flash = welcome
+    clear_user_caches()
+    st.rerun()
+
+
+def end_session(message: str | None = None) -> None:
+    """Forget the session locally (the caller has already told the server, if possible)."""
+    for key in ("token", "messages", "focus", "pending", "delete_request", "view"):
+        st.session_state.pop(key, None)
+    clear_user_caches()
+    if message:
+        st.session_state.flash = message
+
+
+def handle_api_error(err: ApiError) -> None:
+    """A 401 means the session ended: back to the sign-in screen."""
+    if err.status == 401:
+        end_session("Your session ended. Please sign in again.")
+        st.rerun()
+
+
+# --------------------------------------------------------------------------- site password
 def password_gate() -> None:
     """Stop the script until the correct UI_PASSWORD is entered (if one is configured)."""
     if settings.ui_password is None or st.session_state.get("authenticated"):
@@ -276,7 +408,7 @@ def password_gate() -> None:
         with st.form("login_form", border=True):
             password = st.text_input("Password", type="password", placeholder="Access password")
             submitted = st.form_submit_button(
-                "Sign in", type="primary", icon=":material/login:", use_container_width=True
+                "Continue", type="primary", icon=":material/login:", use_container_width=True
             )
         if submitted:
             if hmac.compare_digest(password.encode(), expected.encode()):
@@ -294,38 +426,183 @@ def password_gate() -> None:
     st.stop()
 
 
+# --------------------------------------------------------------------------- sign in / up
+def auth_screen(guest_token: str | None = None) -> None:
+    """Sign in, create an account, or continue as a guest."""
+    client = get_client()
+    ip = end_user_ip()
+    with st.container(key="auth"):
+        if guest_token:
+            sub = "Create a free account to keep your library and build a study streak."
+        else:
+            sub = "Ask questions about your course PDFs and get answers with page citations."
+        st.html(
+            f'<div class="sna-login-head"><img src="{logo_data_uri()}" alt="">'
+            f"<h2>Study Notes Assistant</h2><p>{esc(sub)}</p></div>"
+        )
+        if flash := st.session_state.pop("flash", None):
+            st.info(flash, icon=":material/info:")
+        default = st.session_state.pop("auth_mode", "Sign in")
+        sign_in_tab, sign_up_tab = st.tabs(["Sign in", "Create account"], default=default)
+        with sign_in_tab, st.form("signin_form", border=False):
+            username = st.text_input("Username", key="si_user", autocomplete="username")
+            password = st.text_input(
+                "Password", type="password", key="si_pass", autocomplete="current-password"
+            )
+            if st.form_submit_button(
+                "Sign in", type="primary", icon=":material/login:", use_container_width=True
+            ):
+                try:
+                    payload = client.login(username, password, ip, guest_token=guest_token)
+                except ApiError as err:
+                    st.error(str(err), icon=":material/error:")
+                else:
+                    name = payload["user"]["display_name"]
+                    start_session(payload, f"Welcome back, {name}!")
+        with sign_up_tab, st.form("signup_form", border=False):
+            display = st.text_input("Your name", key="su_name", max_chars=40)
+            new_user = st.text_input(
+                "Username",
+                key="su_user",
+                max_chars=32,
+                autocomplete="username",
+                help="3-32 characters: letters, numbers, dots, dashes, underscores.",
+            )
+            new_pass = st.text_input(
+                "Password",
+                type="password",
+                key="su_pass",
+                autocomplete="new-password",
+                help=f"At least {MIN_PASSWORD} characters. A short phrase is easy to remember.",
+            )
+            confirm = st.text_input(
+                "Confirm password", type="password", key="su_confirm", autocomplete="new-password"
+            )
+            if st.form_submit_button(
+                "Create account",
+                type="primary",
+                icon=":material/person_add:",
+                use_container_width=True,
+            ):
+                if new_pass != confirm:
+                    st.error("The passwords don't match.", icon=":material/error:")
+                else:
+                    try:
+                        payload = client.register(
+                            new_user, new_pass, display or None, ip, guest_token=guest_token
+                        )
+                    except ApiError as err:
+                        st.error(str(err), icon=":material/error:")
+                    else:
+                        name = payload["user"]["display_name"]
+                        start_session(payload, f"Welcome, {name}! Your account is ready.")
+        st.html('<div class="sna-or">or</div>')
+        if guest_token:
+            if st.button(
+                "Back to the guest session", icon=":material/arrow_back:", width="stretch"
+            ):
+                st.session_state.view = "chat"
+                st.rerun()
+        else:
+            if st.button("Continue as guest", icon=":material/person_outline:", width="stretch"):
+                try:
+                    payload = client.start_guest(ip)
+                except ApiError as err:
+                    st.error(str(err), icon=":material/error:")
+                else:
+                    limit = settings.guest_prompt_limit
+                    start_session(payload, f"You're a guest: {plural(limit, 'free prompt')}.")
+            st.html(
+                '<div class="sna-perks">'
+                f"<span>Guests get {plural(settings.guest_prompt_limit, 'free prompt')} and "
+                f"{plural(settings.guest_upload_limit, 'PDF')}; guest data is deleted after "
+                f"{settings.guest_ttl_hours} hours.</span>"
+                "<span>Accounts keep a private library, a study streak and a profile. "
+                "Passwords are stored only as Argon2id hashes.</span></div>"
+            )
+
+
 # --------------------------------------------------------------------------- header
-def header(docs: list[dict[str, Any]] | None, usage: dict[str, Any] | None) -> None:
+def header(docs: list[dict[str, Any]] | None, me: dict[str, Any] | None) -> None:
     """Logo, title, tagline and status chips."""
     chips: list[str] = []
     if docs is not None:
         pages = sum(int(d.get("num_pages", 0)) for d in docs)
-        chips.append(f"{len(docs)} document{'s' if len(docs) != 1 else ''}")
+        chips.append(f'<span class="sna-chip">{esc(plural(len(docs), "document"))}</span>')
         if pages:
-            chips.append(f"{pages:,} pages")
-    if usage:
-        chips.append(f"{usage['requests_remaining']} answers left today")
+            chips.append(f'<span class="sna-chip">{pages:,} pages</span>')
+    if me:
+        if me["user"]["is_guest"]:
+            left = me.get("guest_prompts_left") or 0
+            chips.append(
+                f'<span class="sna-chip warm">Guest · {esc(plural(left, "prompt"))} left</span>'
+            )
+        elif me.get("stats"):
+            streak = int(me["stats"]["current_streak"])
+            text = f"🔥 {streak}-day streak" if streak else "Start a streak today"
+            chips.append(f'<span class="sna-chip warm">{esc(text)}</span>')
     busy = st.session_state.get("indexing_busy", False)
     status = (
         '<span class="sna-chip"><span class="sna-dot busy"></span>Building search…</span>'
         if busy
         else '<span class="sna-chip"><span class="sna-dot"></span>Ready</span>'
     )
-    chip_html = "".join(f'<span class="sna-chip">{esc(c)}</span>' for c in chips)
     st.html(
         f'<div class="sna-hero"><img src="{logo_data_uri()}" alt="">'
         "<div><h1>Study Notes Assistant</h1>"
         "<p>Answers from your own course PDFs, with the file and page for every claim.</p>"
-        f'</div></div><div class="sna-chips">{status}{chip_html}</div>'
+        f'</div></div><div class="sna-chips">{status}{"".join(chips)}</div>'
     )
 
 
+# --------------------------------------------------------------------------- streak
+def streak_card(stats: dict[str, Any]) -> None:
+    """Current streak, this week's strip and today's goal ring."""
+    current = int(stats["current_streak"])
+    if current and not stats["active_today"]:
+        sub = "Study today to keep it going."
+    elif current:
+        sub = f"Longest {plural(int(stats['longest_streak']), 'day')} · keep it up!"
+    else:
+        sub = "Ask a question or make notes to start one."
+    days = "".join(
+        f'<div class="sna-day{" on" if d["active"] else ""}{" today" if d["today"] else ""}'
+        f'{" future" if d["future"] else ""}"><i>{esc(d["day"])}</i>{esc(d["label"])}</div>'
+        for d in stats["week"]
+    )
+    done, goal = int(stats["today"]["done"]), max(1, int(stats["today"]["goal"]))
+    percent = min(100, round(100 * done / goal))
+    st.html(
+        '<div class="sna-streak"><div>'
+        '<div class="sna-streak-top">'
+        f'<span class="sna-streak-num">{current}</span>'
+        f'<span class="sna-streak-label">day streak 🔥</span></div>'
+        f'<div class="sna-streak-sub">{esc(sub)}</div>'
+        f'<div class="sna-week">{days}</div></div>'
+        f'<div class="sna-ring" style="--p:{percent}"><div><span><b>{done}/{goal}</b>'
+        "<small>today&rsquo;s goal</small></span></div></div></div>"
+    )
+
+
+def guest_banner(me: dict[str, Any]) -> None:
+    """Explain the guest limits and offer an account."""
+    left = int(me.get("guest_prompts_left") or 0)
+    limit = int(me.get("guest_prompt_limit") or settings.guest_prompt_limit)
+    cols = st.columns([5, 2], vertical_alignment="center")
+    cols[0].html(
+        '<div class="sna-guest"><span class="sna-pill">'
+        f"{left} of {limit} left</span><span><b>You're trying it as a guest.</b> "
+        "Create a free account to keep your PDFs and build a study streak.</span></div>"
+    )
+    if cols[1].button(
+        "Create account", icon=":material/person_add:", key="guest_cta", width="stretch"
+    ):
+        st.session_state.view = "auth"
+        st.session_state.auth_mode = "Create account"
+        st.rerun()
+
+
 # --------------------------------------------------------------------------- rendering
-def plural(n: int, word: str) -> str:
-    """``1 file`` / ``3 files``."""
-    return f"{n} {word}{'' if n == 1 else 's'}"
-
-
 def file_chips(names: list[str]) -> None:
     """Attachment chips under a user message."""
     if names:
@@ -372,7 +649,7 @@ def render_answer_footer(status: str, sources: list[dict[str, Any]]) -> None:
 def render_notes_footer(message: dict[str, Any], key: str) -> None:
     """Badge, coverage note and a download button under generated study notes."""
     info = message.get("notes", {})
-    st.badge(f"Study notes · {info.get('file', '')}", icon=":material/edit_note:", color="violet")
+    st.badge(f"Study notes · {info.get('file', '')}", icon=":material/edit_note:", color="primary")
     if info.get("truncated"):
         st.caption(
             f"This document is long: the notes cover pages {info.get('pages')} of "
@@ -413,6 +690,14 @@ def render_message(message: dict[str, Any], key: str, latest: bool) -> None:
         kind = message.get("kind", "answer")
         if kind == "error":
             st.warning(message["content"], icon=":material/error:")
+        elif kind == "limit":
+            st.info(message["content"], icon=":material/lock:")
+            if latest and st.button(
+                "Create a free account", icon=":material/person_add:", key=f"lim_{key}"
+            ):
+                st.session_state.view = "auth"
+                st.session_state.auth_mode = "Create account"
+                st.rerun()
         else:
             if message.get("content"):
                 st.markdown(message["content"])
@@ -432,8 +717,12 @@ def notes_actions(docs: list[dict[str, Any]], doc_ids: list[str]) -> list[dict[s
     return [{"label": f"Notes: {names.get(d, 'document')}", "doc_ids": [d]} for d in doc_ids[:6]]
 
 
-def welcome(docs: list[dict[str, Any]]) -> None:
-    """First screen: how to start, and one-click notes for recent documents."""
+def welcome(docs: list[dict[str, Any]], me: dict[str, Any] | None) -> None:
+    """First screen: streak (or guest limits), how to start, quick notes for recent PDFs."""
+    if me and me["user"]["is_guest"]:
+        guest_banner(me)
+    elif me and me.get("stats"):
+        streak_card(me["stats"])
     if not docs:
         st.html(
             '<div class="sna-empty"><b>Your library is empty</b>'
@@ -486,8 +775,11 @@ def _job_line(job: dict[str, Any]) -> None:
 @st.fragment(run_every=2)
 def _live_progress() -> None:
     """Re-runs every 2 s (only this fragment) while vectors are being built."""
+    token = current_token()
+    if not token:
+        return
     try:
-        status = get_client().indexing()
+        status = get_client().indexing(token)
     except ApiError:
         return
     for job in status["jobs"]:
@@ -498,10 +790,10 @@ def _live_progress() -> None:
         st.rerun()  # finished (or paused): one full rerun stops the polling
 
 
-def indexing_panel() -> None:
+def indexing_panel(token: str) -> None:
     """Progress of background indexing. Polls only while a job is actually running."""
     try:
-        status = get_client().indexing()
+        status = get_client().indexing(token)
     except ApiError:
         return
     busy = any(j["state"] in ("queued", "indexing") for j in status["jobs"])
@@ -539,7 +831,7 @@ def confirm_delete(doc: dict[str, Any]) -> None:
     doc_id = str(doc["doc_id"])
     with st.container(border=True, key=f"confirm_box_{doc_id}"):
         st.markdown(f"**Delete {esc(str(doc['filename']))}?**")
-        st.caption("The PDF and its search data are removed. You can upload it again later.")
+        st.caption("It is removed from your library. You can upload it again later.")
         sure = st.checkbox("Yes, delete this file", key=f"sure_{doc_id}")
         col1, col2 = st.columns(2)
         col1.button(
@@ -556,13 +848,15 @@ def confirm_delete(doc: dict[str, Any]) -> None:
     if not (confirmed and sure and st.session_state.get("delete_request") == doc_id):
         return
     st.session_state.pop("delete_request", None)
+    token = current_token()
     try:
-        get_client().delete_document(doc_id, end_user_ip())
+        get_client().delete_document(token or "", doc_id, end_user_ip())
     except ApiError as err:
+        handle_api_error(err)
         st.error(str(err), icon=":material/error:")
         return
     cached_documents.clear()
-    cached_usage.clear()
+    cached_me.clear()
     st.session_state.focus = [d for d in st.session_state.get("focus", []) if d != doc_id]
     st.session_state.flash = f"Deleted {doc['filename']}"
     st.rerun()
@@ -591,6 +885,7 @@ def document_row(doc: dict[str, Any]) -> None:
                 "doc_ids": [doc_id],
                 "label": f"Make notes on {doc['filename']}",
             }
+            st.session_state.view = "chat"
             st.rerun()
         st.button(
             "Delete",
@@ -602,9 +897,55 @@ def document_row(doc: dict[str, Any]) -> None:
         )
 
 
-def sidebar(docs: list[dict[str, Any]], usage: dict[str, Any] | None) -> None:
-    """New chat, the library (with per-document actions) and today's usage."""
+def sign_out() -> None:
+    """End the session on the server (a guest's data goes with it) and locally."""
+    token = current_token()
+    if token:
+        with contextlib.suppress(ApiError):  # the local sign-out still happens
+            get_client().logout(token)
+    end_session("You're signed out.")
+    st.rerun()
+
+
+def user_card(me: dict[str, Any] | None) -> None:
+    """Avatar, name and account actions at the top of the sidebar."""
+    if not me:
+        return
+    user = me["user"]
+    if user["is_guest"]:
+        sub = f"Guest · {plural(int(me.get('guest_prompts_left') or 0), 'prompt')} left"
+    else:
+        sub = f"@{user['username']}"
+    st.html(
+        f'<div class="sna-user"><div class="sna-avatar">{esc(initials(user["display_name"]))}'
+        f"</div><div><b>{esc(user['display_name'])}</b><small>{esc(sub)}</small></div></div>"
+    )
+    left, right = st.columns(2)
+    if user["is_guest"]:
+        if left.button("Sign up", icon=":material/person_add:", key="side_signup", width="stretch"):
+            st.session_state.view = "auth"
+            st.session_state.auth_mode = "Create account"
+            st.rerun()
+    else:
+        viewing_profile = st.session_state.get("view") == "profile"
+        label, icon = (
+            ("Chat", ":material/chat:")
+            if viewing_profile
+            else ("Profile", ":material/account_circle:")
+        )
+        if left.button(label, icon=icon, key="side_profile", width="stretch"):
+            st.session_state.view = "chat" if viewing_profile else "profile"
+            st.rerun()
+    if right.button("Sign out", icon=":material/logout:", key="side_signout", width="stretch"):
+        sign_out()
+
+
+def sidebar(
+    docs: list[dict[str, Any]], usage: dict[str, Any] | None, me: dict[str, Any] | None
+) -> None:
+    """Account, new chat, the library (with per-document actions) and today's usage."""
     with st.sidebar:
+        user_card(me)
         if st.button(
             "New chat",
             icon=":material/add_comment:",
@@ -613,6 +954,7 @@ def sidebar(docs: list[dict[str, Any]], usage: dict[str, Any] | None) -> None:
         ):
             st.session_state.messages = []
             st.session_state.focus = []
+            st.session_state.view = "chat"
             st.rerun()
 
         title = f"Library · {len(docs)}" if docs else "Library"
@@ -626,7 +968,7 @@ def sidebar(docs: list[dict[str, Any]], usage: dict[str, Any] | None) -> None:
         st.html('<div class="sna-side-title" style="margin-top:1rem">Today&rsquo;s usage</div>')
         if usage:
             used, limit = usage["requests_used"], max(1, usage["requests_limit"])
-            st.metric("AI answers left today", usage["requests_remaining"])
+            st.metric("AI answers left today (whole app)", usage["requests_remaining"])
             st.progress(min(1.0, used / limit), text=f"{used} of {limit} used")
             e_used, e_limit = usage["embed_requests_used"], max(1, usage["embed_requests_limit"])
             st.progress(
@@ -639,6 +981,118 @@ def sidebar(docs: list[dict[str, Any]], usage: dict[str, Any] | None) -> None:
             '<div class="sna-foot">Answers use only your uploaded notes. Notes are processed '
             "by an AI service, so please don't upload confidential material.</div>"
         )
+
+
+# --------------------------------------------------------------------------- profile
+def profile_page(me: dict[str, Any]) -> None:
+    """Streak and stats, profile settings, password, and account deletion."""
+    user, stats = me["user"], me.get("stats") or {}
+    client = get_client()
+    token = current_token() or ""
+    if st.button("Back to chat", icon=":material/arrow_back:", key="profile_back"):
+        st.session_state.view = "chat"
+        st.rerun()
+    since = short_date(str(user["created_at"]), "%B %Y")
+    st.html(
+        '<div class="sna-profile-head">'
+        f'<div class="sna-avatar big">{esc(initials(user["display_name"]))}</div>'
+        f"<div><h2>{esc(user['display_name'])}</h2>"
+        f"<p>@{esc(user['username'])} · member since {esc(since)}</p></div></div>"
+    )
+    if stats:
+        streak_card(stats)
+        totals = stats["totals"]
+        tiles = [
+            (stats["longest_streak"], "longest streak (days)"),
+            (stats["active_last_30"], "active days, last 30"),
+            (totals["questions"], "questions asked"),
+            (totals["notes"], "study notes made"),
+            (stats["documents"], "PDFs in your library"),
+            (stats["active_days"], "active days in total"),
+        ]
+        st.html(
+            '<div class="sna-stats">'
+            + "".join(
+                f'<div class="sna-stat"><b>{esc(v)}</b><span>{esc(t)}</span></div>'
+                for v, t in tiles
+            )
+            + "</div>"
+        )
+
+    details, security, danger = st.tabs(["Profile", "Password", "Delete account"])
+    with details, st.form("profile_form", border=False):
+        zones = timezones()
+        tz = user["timezone"] if user["timezone"] in zones else settings.display_timezone
+        name = st.text_input("Display name", value=user["display_name"], max_chars=40)
+        zone = st.selectbox(
+            "Timezone",
+            zones,
+            index=zones.index(tz) if tz in zones else 0,
+            help="Your study days (and streak) follow this timezone.",
+        )
+        goal = st.number_input(
+            "Daily goal (questions + notes)",
+            min_value=1,
+            max_value=50,
+            value=int(user["daily_goal"]),
+        )
+        if st.form_submit_button("Save changes", type="primary", icon=":material/save:"):
+            try:
+                client.update_profile(token, display_name=name, timezone=zone, daily_goal=int(goal))
+            except ApiError as err:
+                handle_api_error(err)
+                st.error(str(err), icon=":material/error:")
+            else:
+                cached_me.clear()
+                st.session_state.flash = "Profile saved."
+                st.rerun()
+    with security, st.form("password_form", border=False, clear_on_submit=True):
+        current = st.text_input(
+            "Current password", type="password", autocomplete="current-password"
+        )
+        new = st.text_input(
+            "New password",
+            type="password",
+            autocomplete="new-password",
+            help=f"At least {MIN_PASSWORD} characters.",
+        )
+        again = st.text_input("Confirm new password", type="password", autocomplete="new-password")
+        st.caption("Changing your password signs you out everywhere else.")
+        if st.form_submit_button("Change password", type="primary", icon=":material/key:"):
+            if new != again:
+                st.error("The new passwords don't match.", icon=":material/error:")
+            else:
+                try:
+                    client.change_password(token, current, new)
+                except ApiError as err:
+                    handle_api_error(err)
+                    st.error(str(err), icon=":material/error:")
+                else:
+                    st.success(
+                        "Password changed. Other sessions were signed out.", icon=":material/check:"
+                    )
+    with danger:
+        st.caption(
+            "This deletes your account, your study streak and every PDF that only you have. "
+            "It cannot be undone."
+        )
+        confirm_pw = st.text_input("Password", type="password", key="del_pw")
+        sure = st.checkbox("I understand that this cannot be undone", key="del_sure")
+        if st.button(
+            "Delete my account",
+            type="primary",
+            icon=":material/delete_forever:",
+            disabled=not (sure and confirm_pw),
+            key="del_go",
+        ):
+            try:
+                client.delete_account(token, confirm_pw)
+            except ApiError as err:
+                handle_api_error(err)
+                st.error(str(err), icon=":material/error:")
+            else:
+                end_session("Your account was deleted.")
+                st.rerun()
 
 
 # --------------------------------------------------------------------------- chat actions
@@ -678,16 +1132,27 @@ def _error_message(text: str) -> None:
     st.session_state.messages.append({"role": "assistant", "content": text, "kind": "error"})
 
 
+def _api_failure(err: ApiError) -> None:
+    """Show a failed request in the chat: sign-in again, guest limit, or a warning."""
+    handle_api_error(err)  # 401: back to sign-in
+    if err.status == 403:
+        st.info(str(err), icon=":material/lock:")
+        st.session_state.messages.append(
+            {"role": "assistant", "content": str(err), "kind": "limit"}
+        )
+        return
+    _error_message(str(err))
+
+
 def ask(question: str) -> None:
     """Answer a question from the notes; the user message is already shown."""
     meta: dict[str, Any] = {"sources": [], "status": "answered"}
     with st.chat_message("assistant", avatar=BOT_AVATAR):
         try:
-            text = _stream_into_bubble(
-                get_client().ask_stream(question, end_user_ip()), meta, "Searching your notes…"
-            )
+            events = get_client().ask_stream(current_token() or "", question, end_user_ip())
+            text = _stream_into_bubble(events, meta, "Searching your notes…")
         except ApiError as err:
-            _error_message(str(err))
+            _api_failure(err)
             return
         if meta.get("error"):
             _error_message(meta["error"])
@@ -706,13 +1171,10 @@ def make_notes(doc_ids: list[str]) -> None:
         meta: dict[str, Any] = {"sources": [], "status": "answered", "notes": {}}
         with st.chat_message("assistant", avatar=BOT_AVATAR):
             try:
-                text = _stream_into_bubble(
-                    get_client().notes_stream(doc_id, end_user_ip()),
-                    meta,
-                    "Reading the document and writing notes…",
-                )
+                events = get_client().notes_stream(current_token() or "", doc_id, end_user_ip())
+                text = _stream_into_bubble(events, meta, "Reading the document and writing notes…")
             except ApiError as err:
-                _error_message(str(err))
+                _api_failure(err)
                 return
             if meta.get("error"):
                 _error_message(meta["error"])
@@ -732,14 +1194,16 @@ def attach(files: list[Any]) -> list[str]:
     """Add attached PDFs to the library inside an assistant bubble; returns their ids."""
     added: list[str] = []
     lines: list[str] = []
+    token = current_token() or ""
     with (
         st.chat_message("assistant", avatar=BOT_AVATAR),
         st.status(f"Adding {plural(len(files), 'PDF')} to your library…") as box,
     ):
         for f in files:
             try:
-                result = get_client().ingest(f.name, f.getvalue(), end_user_ip())
+                result = get_client().ingest(token, f.name, f.getvalue(), end_user_ip())
             except ApiError as err:
+                handle_api_error(err)
                 lines.append(f"✕ **{f.name}**: {err}")
                 st.markdown(lines[-1])
                 continue
@@ -762,6 +1226,7 @@ def attach(files: list[Any]) -> list[str]:
             expanded=bool(failed),
         )
     cached_documents.clear()
+    cached_me.clear()
     content = "\n".join(f"- {line}" for line in lines)
     if added:
         content += "\n\nAsk a question about it, or make study notes:"
@@ -807,7 +1272,8 @@ def handle_submit(text: str, files: list[Any], docs: list[dict[str, Any]]) -> No
     else:
         make_notes(intent.doc_ids)
     cached_usage.clear()
-    st.rerun()  # redraw so the header and sidebar show the new usage counts
+    cached_me.clear()
+    st.rerun()  # redraw so the header, streak and sidebar show the new counts
 
 
 def run_pending(docs: list[dict[str, Any]]) -> None:
@@ -827,7 +1293,8 @@ def run_pending(docs: list[dict[str, Any]]) -> None:
     render_message(user_msg, f"m{len(st.session_state.messages)}", latest=False)
     make_notes(doc_ids)
     cached_usage.clear()
-    st.rerun()  # redraw so the header and sidebar show the new usage counts
+    cached_me.clear()
+    st.rerun()  # redraw so the header, streak and sidebar show the new counts
 
 
 # --------------------------------------------------------------------------- page
@@ -845,28 +1312,39 @@ def main() -> None:
         )
         st.stop()
 
+    token = current_token()
+    if not token or st.session_state.get("view") == "auth":
+        auth_screen(guest_token=token)
+        return
+
     try:
-        docs = cached_documents()
+        me: dict[str, Any] | None = cached_me(token, end_user_ip())
+        docs = cached_documents(token)
     except ApiError as err:
+        handle_api_error(err)
         st.warning(f"Could not load your library: {err}", icon=":material/error:")
-        docs = []
+        me, docs = None, []
     try:
         usage: dict[str, Any] | None = cached_usage()
     except ApiError:
         usage = None
 
-    st.session_state.setdefault("messages", [])
-    header_slot = st.empty()  # drawn after the progress panel knows whether indexing runs
-    indexing_panel()
-    with header_slot.container():
-        header(docs, usage)
-    sidebar(docs, usage)
     if flash := st.session_state.pop("flash", None):
         st.toast(flash, icon=":material/check_circle:")
+    sidebar(docs, usage, me)
+    if st.session_state.get("view") == "profile" and me and not me["user"]["is_guest"]:
+        profile_page(me)
+        return
+
+    st.session_state.setdefault("messages", [])
+    header_slot = st.empty()  # drawn after the progress panel knows whether indexing runs
+    indexing_panel(token)
+    with header_slot.container():
+        header(docs, me)
 
     messages = st.session_state.messages
     if not messages and "pending" not in st.session_state:
-        welcome(docs)
+        welcome(docs, me)
     for i, message in enumerate(messages):
         render_message(message, f"m{i}", latest=i == len(messages) - 1)
     run_pending(docs)

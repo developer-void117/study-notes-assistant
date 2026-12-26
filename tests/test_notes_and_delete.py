@@ -184,11 +184,12 @@ def test_cancel_waits_for_the_running_slice_then_stops(tmp_path: Path) -> None:
 def test_local_backend_notes_and_delete(tmp_path: Path) -> None:
     _, container, _ = make_client(tmp_path, fake=FakeGenAI("Notes (p. 1)"))
     backend = LocalBackend(container.settings, container)
-    doc_id = backend.ingest("os.pdf", make_pdf(PAGES))["doc_id"]
-    events = list(backend.notes_stream(doc_id))
+    token = backend.register("noter", "correct horse battery staple")["token"]
+    doc_id = backend.ingest(token, "os.pdf", make_pdf(PAGES))["doc_id"]
+    events = list(backend.notes_stream(token, doc_id))
     assert events[1]["notes"]["file"] == "os.pdf" and events[-1]["type"] == "done"
-    backend.delete_document(doc_id)
-    assert backend.documents() == []
+    backend.delete_document(token, doc_id)
+    assert backend.documents(token) == []
     with pytest.raises(ApiError) as err:
-        backend.delete_document(doc_id)
+        backend.delete_document(token, doc_id)
     assert err.value.status == 404

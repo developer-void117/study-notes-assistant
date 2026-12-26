@@ -4,6 +4,8 @@ Same methods and errors as :class:`ui.api_client.ApiClient`, so the UI does not 
 which one it talks to. The protections that the FastAPI layer provides in API mode are
 applied here instead:
 
+- accounts: every data call needs a session token (``ApiError(401)`` if it is missing or
+  expired), and works only on that user's library;
 - per-user rate limits (same ``ASK_RATE_LIMIT`` / ``INGEST_RATE_LIMIT`` strings, moving
   window, keyed by the visitor's IP or, failing that, their browser session);
 - upload size limit and question validation (the same pydantic schema as the API);
@@ -15,7 +17,6 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Iterator
-from dataclasses import asdict
 from typing import Any
 
 from limits import parse_many
@@ -23,6 +24,7 @@ from limits.storage import MemoryStorage
 from limits.strategies import MovingWindowRateLimiter
 from pydantic import ValidationError
 
+from app.accounts import AccountError, Principal
 from app.api.schemas import DOC_ID_PATTERN, AskRequest
 from app.config import Settings
 from app.container import Container
@@ -42,6 +44,7 @@ class LocalBackend:
         self._limiter = MovingWindowRateLimiter(MemoryStorage())
         self._ask_limits = parse_many(settings.ask_rate_limit)
         self._ingest_limits = parse_many(settings.ingest_rate_limit)
+        self._auth_limits = parse_many(settings.auth_rate_limit)
         try:  # re-queue chunks that never got vectors (restart, model change)
             self.container.indexer.resume_missing()
         except Exception as exc:  # the app must still start (e.g. no key yet)
@@ -57,34 +60,142 @@ class LocalBackend:
                 log.info("rate_limited", endpoint=name, limit=str(item))
                 raise ApiError(429, f"You're going a bit fast. Please wait {retry} seconds.", retry)
 
-    # ------------------------------------------------------------------ "endpoints"
+    def _principal(self, token: str | None) -> Principal:
+        principal = self.container.accounts.authenticate(token)
+        if principal is None:
+            raise ApiError(401, "Your session has ended. Please sign in again.")
+        return principal
+
+    @staticmethod
+    def _account_error(exc: AccountError) -> ApiError:
+        return ApiError(exc.status, exc.message, exc.retry_after)
+
+    def _session(self, principal: Principal, token: str) -> dict[str, Any]:
+        return {"token": token, "user": principal.public()}
+
+    # ------------------------------------------------------------------ meta
     def health(self) -> bool:
         """Always up: there is no separate server."""
         return True
 
     def usage(self) -> dict[str, Any]:
-        """Today's usage."""
+        """Today's app-wide AI usage."""
         return self.container.usage_payload()
 
-    def documents(self) -> list[dict[str, Any]]:
-        """Ingested documents, newest first."""
-        return [
-            {k: v for k, v in asdict(d).items() if k != "stored_name"}
-            for d in self.container.registry.list_documents()
-        ]
+    # ------------------------------------------------------------------ accounts
+    def register(
+        self,
+        username: str,
+        password: str,
+        display_name: str | None = None,
+        end_user_ip: str | None = None,
+        guest_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an account and sign in (a guest's PDF moves into the new account)."""
+        self._check_rate("auth", self._auth_limits, end_user_ip)
+        try:
+            principal, token = self.container.accounts.register(
+                username, password, display_name, end_user_ip
+            )
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        self.container.accounts.adopt_guest(principal, guest_token)
+        return self._session(principal, token)
 
-    def indexing(self) -> dict[str, Any]:
-        """Background vector-indexing progress."""
-        indexer = self.container.indexer
-        return {"busy": indexer.busy(), "jobs": indexer.status()}
+    def login(
+        self,
+        username: str,
+        password: str,
+        end_user_ip: str | None = None,
+        guest_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Sign in with a username and password (a guest's PDF moves into the account)."""
+        self._check_rate("auth", self._auth_limits, end_user_ip)
+        try:
+            principal, token = self.container.accounts.login(username, password, end_user_ip)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        self.container.accounts.adopt_guest(principal, guest_token)
+        return self._session(principal, token)
 
-    def ingest(self, filename: str, data: bytes, end_user_ip: str | None = None) -> dict[str, Any]:
+    def start_guest(self, end_user_ip: str | None = None) -> dict[str, Any]:
+        """Start a guest session (limited prompts, deleted after a day)."""
+        self._check_rate("auth", self._auth_limits, end_user_ip)
+        self.container.purge_expired()
+        try:
+            principal, token = self.container.accounts.start_guest(end_user_ip)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        return self._session(principal, token)
+
+    def logout(self, token: str) -> None:
+        """End this session (guests: their data is deleted at once)."""
+        principal = self.container.accounts.authenticate(token)
+        if principal is not None and principal.is_guest:
+            self.container.user_delete_account(principal, None)
+        self.container.accounts.logout(token)
+
+    def me(self, token: str, end_user_ip: str | None = None) -> dict[str, Any]:
+        """Profile, streak stats and (for guests) prompts left."""
+        principal = self._principal(token)
+        accounts = self.container.accounts
+        return {
+            "user": principal.public(),
+            "stats": None if principal.is_guest else accounts.stats(principal),
+            "guest_prompts_left": accounts.guest_prompts_left(principal, end_user_ip),
+            "guest_prompt_limit": self.settings.guest_prompt_limit,
+        }
+
+    def update_profile(self, token: str, **fields: Any) -> dict[str, Any]:
+        """Change display name, timezone or daily goal."""
+        principal = self._principal(token)
+        allowed = {
+            k: v for k, v in fields.items() if k in ("display_name", "timezone", "daily_goal")
+        }
+        try:
+            return self.container.accounts.update_profile(principal, **allowed).public()
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def change_password(self, token: str, current_password: str, new_password: str) -> None:
+        """Change the password; every other session is signed out."""
+        principal = self._principal(token)
+        try:
+            self.container.accounts.change_password(
+                principal, current_password, new_password, keep_token=token
+            )
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def delete_account(self, token: str, password: str | None) -> None:
+        """Delete the account and everything only it had."""
+        principal = self._principal(token)
+        try:
+            self.container.user_delete_account(principal, password)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    # ------------------------------------------------------------------ library
+    def documents(self, token: str) -> list[dict[str, Any]]:
+        """This user's documents, newest first."""
+        return self.container.accounts.documents(self._principal(token))
+
+    def indexing(self, token: str) -> dict[str, Any]:
+        """Background vector-indexing progress for this user's documents."""
+        return self.container.user_indexing(self._principal(token))
+
+    def ingest(
+        self, token: str, filename: str, data: bytes, end_user_ip: str | None = None
+    ) -> dict[str, Any]:
         """Add one PDF (keyword-searchable at once; vectors are built in the background)."""
+        principal = self._principal(token)
         self._check_rate("ingest", self._ingest_limits, end_user_ip)
         if len(data) > self.settings.max_upload_bytes:
             raise ApiError(413, f"File is larger than {self.settings.max_upload_mb} MB.")
         try:
-            result = self.container.background_pipeline.ingest_bytes(data, filename)
+            result = self.container.user_ingest(principal, data, filename)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
         except IngestionError as exc:
             log.info("ingest_rejected", reason=type(exc).__name__)
             raise ApiError(exc.status_code, str(exc)) from exc
@@ -93,23 +204,36 @@ class LocalBackend:
             raise ApiError(500, "The server had a problem. Please try again.") from exc
         return dict(result.__dict__)
 
-    def delete_document(self, doc_id: str, end_user_ip: str | None = None) -> None:
-        """Delete a document everywhere (same limits as uploads)."""
+    def delete_document(self, token: str, doc_id: str, end_user_ip: str | None = None) -> None:
+        """Remove a document from this user's library (same limits as uploads)."""
+        principal = self._principal(token)
         self._check_rate("ingest", self._ingest_limits, end_user_ip)
-        if not re.fullmatch(DOC_ID_PATTERN, doc_id) or not self.container.delete_document(doc_id):
+        if not re.fullmatch(DOC_ID_PATTERN, doc_id) or not self.container.user_delete(
+            principal, doc_id
+        ):
             raise ApiError(404, "That document is no longer in your library.")
 
-    def notes_stream(self, doc_id: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+    def notes_stream(
+        self, token: str, doc_id: str, end_user_ip: str | None = None
+    ) -> Iterator[dict[str, Any]]:
         """Study notes for one document, as events (same limits as questions)."""
+        principal = self._principal(token)
         self._check_rate("ask", self._ask_limits, end_user_ip)
         try:
-            yield from self.container.rag.stream_notes(doc_id)
+            self.container.accounts.consume_guest_prompt(principal, end_user_ip)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        try:
+            yield from self.container.user_notes(principal, doc_id)
         except Exception:
             log.exception("notes_stream_failed")
             yield {"type": "error", "code": "internal", "message": "Something went wrong."}
 
-    def ask_stream(self, question: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+    def ask_stream(
+        self, token: str, question: str, end_user_ip: str | None = None
+    ) -> Iterator[dict[str, Any]]:
         """Answer events, exactly like the API's NDJSON stream."""
+        principal = self._principal(token)
         self._check_rate("ask", self._ask_limits, end_user_ip)
         try:
             clean = AskRequest(question=question).question
@@ -117,7 +241,11 @@ class LocalBackend:
             message = exc.errors()[0].get("msg", "That request was not valid.")
             raise ApiError(422, str(message).removeprefix("Value error, ")) from exc
         try:
-            yield from self.container.rag.stream_answer(clean)
+            self.container.accounts.consume_guest_prompt(principal, end_user_ip)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        try:
+            yield from self.container.user_ask(principal, clean)
         except Exception:
             log.exception("stream_failed")
             yield {"type": "error", "code": "internal", "message": "Something went wrong."}

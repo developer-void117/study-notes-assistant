@@ -134,3 +134,9 @@ def test_config_errors_never_echo_secrets() -> None:
     text = str(err.value)
     assert "CHUNK_OVERLAP_TOKENS" in text
     assert key not in text and "app-secret-value" not in text and "pw-secret" not in text
+
+
+def test_empty_ui_password_means_no_gate() -> None:
+    """Regression test for BUG-034: ``UI_PASSWORD=`` must not enable a blank-password gate."""
+    assert Settings(_env_file=None, ui_password="").ui_password is None  # type: ignore[call-arg]
+    assert Settings(_env_file=None, ui_password="  x ").ui_password is not None  # type: ignore[call-arg]

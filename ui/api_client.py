@@ -41,6 +41,8 @@ def _error_from(response: httpx.Response) -> ApiError:
         body = {}
     detail = body.get("detail") or body.get("answer") or ""
     retry = _retry_after(response)
+    if body.get("code") in ("account", "session") and detail:
+        return ApiError(response.status_code, str(detail), retry)  # already user-facing
     if response.status_code == 429:
         if "Daily limit" in str(body.get("answer", "")):
             return ApiError(429, body["answer"], retry)
@@ -82,8 +84,11 @@ class ApiClient:
         """Close pooled connections."""
         self._http.close()
 
-    def _headers(self, end_user_ip: str | None) -> dict[str, str]:
-        return {END_USER_IP_HEADER: end_user_ip} if end_user_ip else {}
+    def _headers(self, end_user_ip: str | None, token: str | None = None) -> dict[str, str]:
+        headers = {END_USER_IP_HEADER: end_user_ip} if end_user_ip else {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         try:
@@ -96,7 +101,7 @@ class ApiClient:
             raise _error_from(response)
         return response
 
-    # ------------------------------------------------------------------ endpoints
+    # ------------------------------------------------------------------ meta
     def health(self) -> bool:
         """True if the API answers /health."""
         try:
@@ -105,48 +110,108 @@ class ApiClient:
             return False
 
     def usage(self) -> dict[str, Any]:
-        """GET /usage."""
+        """GET /usage (app-wide AI quota)."""
         return self._request("GET", "/usage").json()
 
-    def documents(self) -> list[dict[str, Any]]:
-        """GET /documents."""
-        return self._request("GET", "/documents").json()
+    # ------------------------------------------------------------------ accounts
+    def register(
+        self,
+        username: str,
+        password: str,
+        display_name: str | None = None,
+        end_user_ip: str | None = None,
+        guest_token: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /auth/register -> {"token", "user"} (a guest token moves the guest's PDF)."""
+        body = {"username": username, "password": password, "display_name": display_name}
+        headers = self._headers(end_user_ip, guest_token)
+        return self._request("POST", "/auth/register", json=body, headers=headers).json()
 
-    def indexing(self) -> dict[str, Any]:
-        """GET /indexing: background vector-indexing progress."""
-        return self._request("GET", "/indexing").json()
+    def login(
+        self,
+        username: str,
+        password: str,
+        end_user_ip: str | None = None,
+        guest_token: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /auth/login -> {"token", "user"} (a guest token moves the guest's PDF)."""
+        body = {"username": username, "password": password}
+        headers = self._headers(end_user_ip, guest_token)
+        return self._request("POST", "/auth/login", json=body, headers=headers).json()
 
-    def ingest(self, filename: str, data: bytes, end_user_ip: str | None = None) -> dict[str, Any]:
+    def start_guest(self, end_user_ip: str | None = None) -> dict[str, Any]:
+        """POST /auth/guest -> {"token", "user"}."""
+        return self._request("POST", "/auth/guest", headers=self._headers(end_user_ip)).json()
+
+    def logout(self, token: str) -> None:
+        """POST /auth/logout (ends this session)."""
+        self._request("POST", "/auth/logout", headers=self._headers(None, token))
+
+    def me(self, token: str, end_user_ip: str | None = None) -> dict[str, Any]:
+        """GET /me -> {"user", "stats", "guest_prompts_left"}."""
+        return self._request("GET", "/me", headers=self._headers(end_user_ip, token)).json()
+
+    def update_profile(self, token: str, **fields: Any) -> dict[str, Any]:
+        """PATCH /me (display_name, timezone, daily_goal) -> the updated user."""
+        return self._request("PATCH", "/me", json=fields, headers=self._headers(None, token)).json()
+
+    def change_password(self, token: str, current_password: str, new_password: str) -> None:
+        """POST /me/password (signs out every other session)."""
+        body = {"current_password": current_password, "new_password": new_password}
+        self._request("POST", "/me/password", json=body, headers=self._headers(None, token))
+
+    def delete_account(self, token: str, password: str | None) -> None:
+        """POST /me/delete: the account, its library links and its streak are deleted."""
+        body = {"password": password}
+        self._request("POST", "/me/delete", json=body, headers=self._headers(None, token))
+
+    # ------------------------------------------------------------------ library
+    def documents(self, token: str) -> list[dict[str, Any]]:
+        """GET /documents (this user's library)."""
+        return self._request("GET", "/documents", headers=self._headers(None, token)).json()
+
+    def indexing(self, token: str) -> dict[str, Any]:
+        """GET /indexing: background vector-indexing progress for this user's PDFs."""
+        return self._request("GET", "/indexing", headers=self._headers(None, token)).json()
+
+    def ingest(
+        self, token: str, filename: str, data: bytes, end_user_ip: str | None = None
+    ) -> dict[str, Any]:
         """POST /ingest with one PDF."""
         return self._request(
             "POST",
             "/ingest",
             files={"file": (filename, data, "application/pdf")},
-            headers=self._headers(end_user_ip),
+            headers=self._headers(end_user_ip, token),
         ).json()
 
-    def delete_document(self, doc_id: str, end_user_ip: str | None = None) -> None:
-        """DELETE /documents/{doc_id}."""
-        self._request("DELETE", f"/documents/{doc_id}", headers=self._headers(end_user_ip))
+    def delete_document(self, token: str, doc_id: str, end_user_ip: str | None = None) -> None:
+        """DELETE /documents/{doc_id} (from this user's library)."""
+        self._request("DELETE", f"/documents/{doc_id}", headers=self._headers(end_user_ip, token))
 
-    def ask_stream(self, question: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+    def ask_stream(
+        self, token: str, question: str, end_user_ip: str | None = None
+    ) -> Iterator[dict[str, Any]]:
         """POST /ask (stream) and yield NDJSON events as dicts.
 
         Raises:
-            ApiError: before any event if the request is rejected (401/422/429/...).
+            ApiError: before any event if the request is rejected (401/403/422/429/...).
         """
-        return self._stream("/ask", {"question": question, "stream": True}, end_user_ip)
+        body = {"question": question, "stream": True}
+        return self._stream("/ask", body, end_user_ip, token)
 
-    def notes_stream(self, doc_id: str, end_user_ip: str | None = None) -> Iterator[dict[str, Any]]:
+    def notes_stream(
+        self, token: str, doc_id: str, end_user_ip: str | None = None
+    ) -> Iterator[dict[str, Any]]:
         """POST /notes and yield NDJSON events (study notes for one document)."""
-        return self._stream("/notes", {"doc_id": doc_id}, end_user_ip)
+        return self._stream("/notes", {"doc_id": doc_id}, end_user_ip, token)
 
     def _stream(
-        self, path: str, body: dict[str, Any], end_user_ip: str | None
+        self, path: str, body: dict[str, Any], end_user_ip: str | None, token: str
     ) -> Iterator[dict[str, Any]]:
         try:
             with self._http.stream(
-                "POST", path, json=body, headers=self._headers(end_user_ip)
+                "POST", path, json=body, headers=self._headers(end_user_ip, token)
             ) as response:
                 if response.status_code >= 400:
                     response.read()

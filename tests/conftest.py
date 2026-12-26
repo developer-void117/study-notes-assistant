@@ -25,6 +25,18 @@ def _no_real_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Argon2id with tiny parameters in tests only (production keeps 64 MiB, t=3)."""
+    from argon2 import PasswordHasher
+
+    from app.accounts import passwords
+
+    monkeypatch.setattr(
+        passwords, "_HASHER", PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Strip real secrets from the environment and point data at a temp dir."""
     for var in ("GEMINI_API_KEY", "APP_API_KEY", "GEMINI_MODEL"):

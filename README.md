@@ -15,21 +15,25 @@ citations (file + page) for every claim.
   to the free tier's ceiling).
 - **Runs free in the cloud, no credit card:** Streamlit Community Cloud hosts the app and Neon
   Postgres (with pgvector) keeps the notes, vectors, counters and caches.
+- **Accounts, guests and a study streak:** sign up with a username and password (Argon2id
+  hashes, hashed session tokens, lockout after repeated failures), or try it as a guest with
+  2 free prompts. Every user has a private library, a daily study streak with a weekly
+  strip and goal ring, and a profile page.
 - **Built for the internet:** API-key auth, per-IP rate limits, strict upload validation,
   prompt-injection defences, a hardened container and a CI/CD pipeline.
 
 [![CI/CD](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml)
 
-![A cited answer: the question, a four-point answer, a citation chip for os_notes.pdf page 5 and the expanded source passage](docs/images/answer.png)
+![A cited answer: the question, a four-point answer and a citation chip for os_notes.pdf page 5, with the signed-in user, library and usage in the sidebar](docs/images/answer.png)
 
 <table>
 <tr>
-<td width="68%"><img src="docs/images/notes-dark.png" alt="Study notes for a whole PDF in dark mode, each point citing its page"></td>
-<td width="32%"><img src="docs/images/phone.png" alt="The same answer on a phone-sized screen"></td>
+<td width="68%"><img src="docs/images/profile.png" alt="Profile page: study streak with a week strip and daily goal ring, six stat tiles, and profile settings"></td>
+<td width="32%"><img src="docs/images/phone.png" alt="Guest mode on a phone: 2 of 2 free prompts left and a create-account button"></td>
 </tr>
 <tr>
-<td align="center"><sub>"make notes on ml notes": whole-document study notes, every point cited</sub></td>
-<td align="center"><sub>Phone layout</sub></td>
+<td align="center"><sub>Profile: streak, weekly strip, daily goal and stats</sub></td>
+<td align="center"><sub>Guest mode on a phone</sub></td>
 </tr>
 </table>
 
@@ -38,10 +42,11 @@ citations (file + page) for every claim.
 | | |
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
-| Tests | **234** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Accounts | Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
+| Tests | **265** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
-| Engineering log | [31 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
+| Engineering log | [34 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
 
 ## Contents
 
@@ -99,7 +104,8 @@ flowchart LR
 | Retrieval | [app/retrieval/](app/retrieval/) | Chroma + BM25 → RRF → top-k with similarity gate; query and result caches. |
 | LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
 | RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
-| API | [app/api/](app/api/) | `/health`, `/ingest`, `/ask`, `/notes`, `/usage`, `/documents`, `DELETE /documents/{id}`. |
+| Accounts | [app/accounts/](app/accounts/) | Users, guests, sessions, per-user libraries, study streaks and auth throttling, in the same database. |
+| API | [app/api/](app/api/) | `/auth/*`, `/me`, `/health`, `/ingest`, `/ask`, `/notes`, `/usage`, `/documents`, `DELETE /documents/{id}`. |
 | Storage | [app/db.py](app/db.py), [app/retrieval/pg_vector_store.py](app/retrieval/pg_vector_store.py) | One SQL layer for SQLite (local) and Postgres + pgvector (cloud, `DATABASE_URL`). |
 | UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Chat with a + button for PDFs, "make notes" requests ([ui/intents.py](ui/intents.py)), streamed answers and sources, library with notes/delete, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
 | Eval | [eval/](eval/) | 20 labelled questions + 3 out-of-scope ones; hit-rate@5, MRR, gate sweep. |
@@ -154,6 +160,15 @@ Or with Docker: `docker compose up -d --build`, then open <http://localhost:8501
 
 ## Using it
 
+- **Sign in, create an account, or continue as a guest.** Guests get 2 free prompts and
+  1 PDF, and their data is deleted after 24 hours. If a guest then creates an account (or
+  signs in), their PDF moves into that account. The first account created on an existing
+  install adopts the documents that were already there.
+- **Study streak:** each day you ask a question, make notes or upload a PDF counts, in your
+  own timezone. The streak card shows the current and longest streak, this week, and
+  today's progress towards your daily goal (5 by default, set on the profile page).
+- **Profile:** stats, display name, timezone, daily goal, password change (signs out your
+  other sessions) and account deletion (password plus a confirmation tick).
 - **Attach** PDFs with the **+** in the message box, one or several at once (max 20 MB,
   300 pages, not encrypted, must contain text). Re-uploading an unchanged file is skipped
   instantly.
@@ -179,17 +194,24 @@ python scripts/make_sample_pdf.py               # sample PDFs from eval/corpus
 
 ### API
 
-All endpoints except `/health` need the `X-API-Key` header.
+All endpoints except `/health` need the `X-API-Key` header (the UI's server-side key).
+Everything except `/health`, `/usage` and the `/auth/register|login|guest` routes also needs
+`Authorization: Bearer <session token>` from one of those routes.
 
 | Endpoint | Purpose | Limit (per client IP) |
 |---|---|---|
 | `GET /health` | Liveness | unlimited |
+| `POST /auth/register`, `/auth/login` | `{"username", "password"}`; returns a session token. A guest's bearer token, if sent, moves the guest's library into the account | 10/minute, 100/day, plus lockout |
+| `POST /auth/guest` | Starts a guest session (2 prompts, 1 PDF) | same as above, 20 guests per IP per day |
+| `POST /auth/logout` | Ends the session (a guest's data is deleted) | default |
+| `GET /me`, `PATCH /me` | Profile, streak and stats; update name, timezone, daily goal | default |
+| `POST /me/password`, `/me/delete` | Change password (other sessions signed out); delete the account | auth limit |
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |
 | `POST /ask` | `{"question": "..."}`; NDJSON stream with `Accept: application/x-ndjson`, else JSON | 10/minute, 200/day |
 | `POST /notes` | `{"doc_id": "<64 hex>"}`; NDJSON stream of study notes for the whole document | same as `/ask` |
 | `DELETE /documents/{doc_id}` | Removes the PDF, its chunks and vectors; 404 if unknown | same as `/ingest` |
-| `GET /usage` | Gemini answer and embedding requests used/remaining, cache hits, reset time | default |
-| `GET /documents` | Ingested documents | default |
+| `GET /usage` | App-wide AI answer and embedding requests used/remaining, cache hits, reset time | default |
+| `GET /documents` | The signed-in user's library | default |
 
 ```bash
 curl -s http://localhost:8000/ask -H "X-API-Key: $APP_API_KEY" \
@@ -461,8 +483,14 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 - **Text PDFs only:** no OCR for scanned pages; images, formulas and tables come through
   as pypdf extracts them (sometimes jumbled).
-- **One shared library:** all users see the same documents and share one Gemini quota.
-  There are no per-user accounts, so anyone with the password can delete any document.
+- **One shared AI quota:** every user and guest draws on the same daily Gemini limits. Guests
+  are capped (2 prompts each, and 2 per IP per day), but a determined visitor with many IPs
+  could still use up the day's quota.
+- **A browser refresh signs you out:** Streamlit has no secure cookie API, so the session
+  token lives only in the server-side session state. This is safer (nothing for a script to
+  steal) but less convenient.
+- **No password reset by email:** there is no email on file. A forgotten password means a
+  new account (or an admin edit in the database).
 - **Notes on long documents are partial:** notes read at most `NOTES_MAX_INPUT_TOKENS`
   (default 100k, capped at 60% of `GEMINI_TPM`); beyond that the app says which pages were
   covered.
