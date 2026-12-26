@@ -281,3 +281,74 @@ def test_google_button_only_when_configured(
         assert [t.label for t in at.tabs] == ["Sign in", "Create account"]  # passwords still work
     finally:
         os.environ.pop("GOOGLE_CLIENT_ID", None)
+
+
+def test_quiz_one_question_at_a_time_then_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pick, check, see the explanation, next; the summary lists the topics missed."""
+    from ui.local_backend import LocalBackend
+
+    questions = [
+        {
+            "question_id": f"{i:032x}",
+            "doc_id": "e" * 64,
+            "file": "bio.pdf",
+            "topic": topic,
+            "question": f"Question {i}: which is right?",
+            "options": ["Right", "Wrong one", "Wrong two", "Wrong three"],
+            "page": 2,
+        }
+        for i, topic in enumerate(["Genetics", "Enzymes"])
+    ]
+
+    def fake_answer(self, token, question_id, chosen):  # type: ignore[no-untyped-def]
+        return {
+            "correct": chosen == 0,
+            "answer_index": 0,
+            "explanation": "Because the notes say so.",
+            "topic": "x",
+            "page": 2,
+            "next_review": "2027-03-02",
+        }
+
+    monkeypatch.setattr(LocalBackend, "answer", fake_answer)
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    next(b for b in at.button if b.label == "Continue as guest").click().run()
+    at.session_state["quiz"] = {
+        "title": "Quiz: bio.pdf",
+        "mode": "quiz",
+        "questions": questions,
+        "i": 0,
+        "results": [],
+        "checked": None,
+        "doc_id": "e" * 64,
+        "requested": 2,
+    }
+    at.session_state["view"] = "quiz"
+    at.run()
+    assert not at.exception
+    check = next(b for b in at.button if b.label == "Check answer")
+    assert check.disabled  # nothing picked yet
+
+    at.radio[0].set_value(1).run()  # wrong
+    next(b for b in at.button if b.label == "Check answer").click().run()
+    assert any("Not quite" in e.value and "Right" in e.value for e in at.error)
+    next(b for b in at.button if b.label == "Next question").click().run()
+
+    at.radio[0].set_value(0).run()  # right
+    next(b for b in at.button if b.label == "Check answer").click().run()
+    assert any("Correct!" in s.value for s in at.success)
+    next(b for b in at.button if b.label == "See results").click().run()
+    assert not at.exception
+    assert any("Topics missed:** Genetics" in m.value for m in at.markdown)
+    assert any(b.label == "Practise Genetics" for b in at.button)
+
+
+def test_progress_page_empty_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    next(b for b in at.button if b.label == "Continue as guest").click().run()
+    at.session_state["view"] = "progress"
+    at.run()
+    assert not at.exception
+    assert any("No quiz answers yet" in str(h.proto) for h in at.get("html"))

@@ -224,7 +224,9 @@ class GeminiClient(GeminiBase, LLMClient):
         super().__init__(settings, guard, sdk_client, sleep, jitter, max_retries)
 
     # -- config
-    def _config(self, system: str, max_output_tokens: int | None = None) -> Any:
+    def _config(
+        self, system: str, max_output_tokens: int | None = None, json_output: bool = False
+    ) -> Any:
         from google.genai import types
 
         s = self.settings
@@ -233,6 +235,8 @@ class GeminiClient(GeminiBase, LLMClient):
             "max_output_tokens": max_output_tokens or s.gemini_max_output_tokens,
             "temperature": s.gemini_temperature,
         }
+        if json_output:
+            kwargs["response_mime_type"] = "application/json"
         if s.gemini_thinking_budget is not None and supports_thinking_budget(self.model):
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_budget=s.gemini_thinking_budget
@@ -269,11 +273,15 @@ class GeminiClient(GeminiBase, LLMClient):
 
     # -- public API
     def generate(
-        self, system: str, prompt: str, max_output_tokens: int | None = None
+        self,
+        system: str,
+        prompt: str,
+        max_output_tokens: int | None = None,
+        json_output: bool = False,
     ) -> LLMResponse:
         """One-shot generation with quota protection and retries."""
         estimate = self.estimate_tokens(system, prompt, max_output_tokens)
-        config = self._config(system, max_output_tokens)
+        config = self._config(system, max_output_tokens, json_output)
         for attempt in self._attempts(estimate):
             started = time.perf_counter()
             try:

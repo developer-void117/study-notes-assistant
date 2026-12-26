@@ -19,12 +19,24 @@ citations (file + page) for every claim.
   hashes, hashed session tokens, lockout after repeated failures), or try it as a guest with
   2 free prompts. Every user has a private library, a daily study streak with a weekly
   strip and goal ring, and a profile page.
+- **Quizzes, weak topics and daily revision:** *Quiz me* writes up to 10 exam-style
+  multiple-choice questions from one PDF (validated JSON, answers checked on the server).
+  Every answer is saved; the Progress screen ranks topics Weak / Improving / Strong with a
+  *Practise* button, and wrong answers come back the next day (then after 3, 7 and 14 days,
+  never after your exam date).
 - **Built for the internet:** API-key auth, per-IP rate limits, strict upload validation,
   prompt-injection defences, a hardened container and a CI/CD pipeline.
 
 [![CI/CD](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/developer-void117/study-notes-assistant/actions/workflows/ci.yml)
 
 ![A cited answer: the question, a four-point answer and a citation chip for os_notes.pdf page 5, with the signed-in user, library and usage in the sidebar](docs/images/answer.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/quiz.png" alt="Quiz: question 1 of 10 on Processes and Threads, the wrong pick marked, the correct answer, a short explanation and page 1"></td>
+<td width="50%"><img src="docs/images/progress.png" alt="Progress: topics weakest first, each with a status badge, correct count, file and a Practise button"></td>
+</tr>
+</table>
 
 <table>
 <tr>
@@ -43,7 +55,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **297** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **347** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -106,6 +118,7 @@ flowchart LR
 | LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
 | RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
 | Accounts | [app/accounts/](app/accounts/) | Users, guests, sessions, per-user libraries, study streaks and auth throttling, in the same database. |
+| Study | [app/study/](app/study/) | Quiz generation and validation, saved answers, topic accuracy and spaced-repetition revision, in the same database. |
 | API | [app/api/](app/api/) | `/auth/*`, `/me`, `/health`, `/ingest`, `/ask`, `/notes`, `/usage`, `/documents`, `DELETE /documents/{id}`. |
 | Storage | [app/db.py](app/db.py), [app/retrieval/pg_vector_store.py](app/retrieval/pg_vector_store.py) | One SQL layer for SQLite (local) and Postgres + pgvector (cloud, `DATABASE_URL`). |
 | UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Chat with a + button for PDFs, "make notes" requests ([ui/intents.py](ui/intents.py)), streamed answers and sources, library with notes/delete, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
@@ -205,6 +218,19 @@ sets one on the profile page.
   document's ⋮ menu. You get structured study notes for the whole document (key concepts,
   formulas, a quick review), each point citing its page, with a *Download notes* button.
   Notes are cached, so asking again costs nothing.
+- **Quiz me** from a document's ⋮ menu or under its notes. Up to 10 multiple-choice
+  questions in the style of your exam (set *Exam* and *Level* in Profile → Study plan),
+  written only from that PDF; fewer when the PDF is short, and none for a PDF with too
+  little text. One question at a time; after each answer you see the correct option, a short
+  explanation and the page. The end screen shows your score, the topics you missed and a
+  *Practise* button. Each quiz is one AI request (plus one retry if the reply is invalid).
+- **Progress:** every answer is saved. Topics are listed weakest first: Weak under 60%,
+  Improving 60-79%, Strong 80% or more, and "Not enough data" below 3 answers. Topic names
+  are reused across quizzes on the same document. *Practise* starts a quiz on that topic.
+- **Today's revision:** set an exam date in Profile → Study plan to see the days left. The
+  home screen lists up to 10 questions due today. A wrong answer is due the next day; correct
+  answers in a row come back after 3, then 7, then 14 days; nothing is scheduled after the
+  exam date. Revision uses no AI requests.
 - **Delete** a document from its ⋮ menu: tick "Yes, delete this file", then *Delete*. The
   PDF, its chunks and its vectors are removed.
 - The **sidebar** shows today's AI answers left, uploads and search usage, and the reset
@@ -237,6 +263,11 @@ Everything except `/health`, `/usage` and the `/auth/register|login|guest` route
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |
 | `POST /ask` | `{"question": "..."}`; NDJSON stream with `Accept: application/x-ndjson`, else JSON | 10/minute, 200/day |
 | `POST /notes` | `{"doc_id": "<64 hex>"}`; NDJSON stream of study notes for the whole document | same as `/ask` |
+| `POST /quiz` | `{"doc_id": "<64 hex>", "topic": "optional"}`; up to 10 questions, without their answers | same as `/ask` |
+| `POST /quiz/answer` | `{"question_id": "<32 hex>", "chosen": 0-3}`; checks on the server, saves the answer, schedules the review | default |
+| `GET /progress` | Per-topic accuracy and status, weakest first | default |
+| `GET /revision` | Up to 10 questions due today, plus the next review date | default |
+| `PATCH /me/study` | `{"exam", "level", "exam_date": "YYYY-MM-DD" or ""}` | default |
 | `DELETE /documents/{doc_id}` | Removes the PDF, its chunks and vectors; 404 if unknown | same as `/ingest` |
 | `GET /usage` | App-wide AI answer and embedding requests used/remaining, cache hits, reset time | default |
 | `GET /documents` | The signed-in user's library | default |
@@ -537,6 +568,10 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
   wake up). Visitor IPs come from the proxy's `X-Forwarded-For` header, which a client can
   forge, so per-visitor limits can be dodged. The daily Gemini caps still hold, and
   `UI_PASSWORD` keeps strangers out.
+- **Quiz topics come from the AI:** on documents laid out as numbered questions, topic
+  names can be long ("Question 1: Count file extensions"). They are reused per document, so
+  progress still adds up, but they read less like syllabus topics.
+- **Revision follows your profile's timezone** and has no reminders or push notifications.
 - **Encrypted PDFs are always rejected**, even ones with only permission restrictions.
 - **Uploads are rate-bound:** meaning-based search for a 150-page PDF takes ~2.5 minutes at
   the free tier's 100 texts/minute (keyword search works at once). If the daily embedding

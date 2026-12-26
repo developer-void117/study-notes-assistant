@@ -28,6 +28,7 @@ from app.accounts import AccountError, Principal
 from app.api.ratelimit import build_limiter, client_key, rate_limit_handler
 from app.api.schemas import (
     DOC_ID_PATTERN,
+    AnswerRequest,
     AskRequest,
     AskResponse,
     DeleteAccountRequest,
@@ -39,8 +40,10 @@ from app.api.schemas import (
     NotesRequest,
     PasswordChange,
     ProfileUpdate,
+    QuizRequest,
     RegisterRequest,
     SourceOut,
+    StudyUpdate,
     UsageResponse,
 )
 from app.api.security import (
@@ -192,9 +195,11 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         accounts = container.accounts
         stats = None if user.is_guest else await run_in_threadpool(accounts.stats, user)
         left = await run_in_threadpool(accounts.guest_prompts_left, user, end_user_ip(request))
+        study = await run_in_threadpool(container.study.profile, user)
         return {
             "user": user.public(),
             "stats": stats,
+            "study": study,
             "guest_prompts_left": left,
             "guest_prompt_limit": settings.guest_prompt_limit,
         }
@@ -315,6 +320,48 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             _safe_events(lambda: container.user_notes(user, body.doc_id)),
             media_type=NDJSON,
             headers={"X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/quiz", dependencies=auth, tags=["study"])
+    @limiter.limit(lambda: settings.ask_rate_limit)
+    async def quiz(
+        request: Request,
+        body: QuizRequest,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Up to 10 multiple-choice questions from one document (one AI request).
+
+        Questions come without their answers; POST /quiz/answer checks each attempt.
+        """
+        await run_in_threadpool(container.accounts.consume_guest_prompt, user, end_user_ip(request))
+        return await run_in_threadpool(container.user_quiz, user, body.doc_id, body.topic)
+
+    @app.post("/quiz/answer", dependencies=auth, tags=["study"])
+    async def quiz_answer(
+        body: AnswerRequest,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Check one answer, save it, and schedule the question's next review."""
+        return await run_in_threadpool(container.study.answer, user, body.question_id, body.chosen)
+
+    @app.get("/progress", dependencies=auth, tags=["study"])
+    async def progress(user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """Accuracy per topic, weakest first, plus the exam countdown."""
+        return await run_in_threadpool(container.study.progress, user)
+
+    @app.get("/revision", dependencies=auth, tags=["study"])
+    async def revision(user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """Today's revision: up to 10 due questions (no AI request)."""
+        return await run_in_threadpool(container.study.revision, user)
+
+    @app.patch("/me/study", dependencies=auth, tags=["study"])
+    async def update_study(
+        body: StudyUpdate,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Set the exam, level and exam date used for quizzes and revision."""
+        return await run_in_threadpool(
+            container.study.update_profile, user, body.exam, body.level, body.exam_date
         )
 
     @app.delete("/documents/{doc_id}", dependencies=auth, tags=["notes"])

@@ -33,6 +33,7 @@ from app.retrieval.bm25 import BM25Index
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.retriever import Retriever
 from app.retrieval.vector_store import BaseVectorStore, VectorStore
+from app.study.service import StudyError, StudyService
 
 log = get_logger(__name__)
 _ACTIVE = ("queued", "indexing", "paused")  # indexing jobs still in progress
@@ -228,10 +229,39 @@ class Container:
                 )
         return result
 
+    @cached_property
+    def study(self) -> StudyService:
+        """Quizzes, weak-topic tracking and daily revision (same database)."""
+        accounts = self.accounts  # creates the users/user_documents tables first
+        return StudyService(
+            self.registry.db,
+            self.settings,
+            self.registry,
+            lambda: self.rag.llm,
+            self.rag.counter,
+            accounts.today,
+        )
+
+    def _filename(self, principal: Principal, doc_id: str) -> str:
+        for doc in self.accounts.documents(principal):
+            if str(doc["doc_id"]) == doc_id:
+                return str(doc["filename"])
+        raise StudyError(404, "That document is no longer in your library.")
+
+    def user_quiz(
+        self, principal: Principal, doc_id: str, topic: str | None = None
+    ) -> dict[str, Any]:
+        """A new quiz on one of this user's documents (optionally one topic)."""
+        filename = self._filename(principal, doc_id)  # also the ownership check
+        quiz = self.study.create_quiz(principal, doc_id, filename, topic)
+        self.accounts.record_activity(principal, "questions")
+        return quiz
+
     def user_delete(self, principal: Principal, doc_id: str) -> bool:
         """Remove a document from this user's library; delete it for good if no one has it."""
         if not self.accounts.unlink(principal, doc_id):
             return False
+        self.study.forget_document(principal, doc_id)
         if self.accounts.owner_count(doc_id) == 0:
             self.delete_document(doc_id)
         return True

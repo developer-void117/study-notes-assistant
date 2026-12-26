@@ -312,6 +312,12 @@ def cached_me(token: str, ip: str | None) -> dict[str, Any]:
     return get_client().me(token, ip)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_revision(token: str) -> dict[str, Any]:
+    """Today's due questions; cleared after every answer."""
+    return get_client().revision(token)
+
+
 @st.cache_data(ttl=10, show_spinner=False)
 def api_is_up() -> bool:
     """Health check, cached briefly so every rerun does not ping the API."""
@@ -374,6 +380,7 @@ def clear_user_caches() -> None:
     cached_documents.clear()
     cached_me.clear()
     cached_usage.clear()
+    cached_revision.clear()
 
 
 def start_session(payload: dict[str, Any], welcome: str) -> None:
@@ -690,6 +697,14 @@ def render_notes_footer(message: dict[str, Any], key: str) -> None:
         icon=":material/download:",
         key=f"dl_{key}",
     )
+    if info.get("doc_id") and st.button(
+        "Quiz me",
+        icon=":material/quiz:",
+        key=f"quiz_{key}",
+        type="primary",
+        help="10 multiple-choice questions from this PDF, in your exam's style",
+    ):
+        start_quiz(str(info["doc_id"]))
 
 
 def render_actions(message: dict[str, Any], key: str) -> None:
@@ -749,6 +764,8 @@ def welcome(docs: list[dict[str, Any]], me: dict[str, Any] | None) -> None:
         guest_banner(me)
     elif me and me.get("stats"):
         streak_card(me["stats"])
+    if me:
+        revision_card(me)
     if not docs:
         st.html(
             '<div class="sna-empty"><b>Your library is empty</b>'
@@ -913,6 +930,10 @@ def document_row(doc: dict[str, Any]) -> None:
             }
             st.session_state.view = "chat"
             st.rerun()
+        if st.button(
+            "Quiz me", icon=":material/quiz:", key=f"q_{doc_id}", use_container_width=True
+        ):
+            start_quiz(doc_id)
         st.button(
             "Delete",
             icon=":material/delete:",
@@ -990,23 +1011,30 @@ def user_card(me: dict[str, Any] | None) -> None:
         f'<div class="sna-user"><div class="sna-avatar">{esc(initials(user["display_name"]))}'
         f"</div><div><b>{esc(user['display_name'])}</b><small>{esc(sub)}</small></div></div>"
     )
+    pages = ["Chat", "Progress"] + ([] if user["is_guest"] else ["Profile"])
+    current = {"chat": "Chat", "progress": "Progress", "profile": "Profile"}.get(
+        st.session_state.get("view", "chat")
+    )
+    choice = st.segmented_control(
+        "Go to",
+        pages,
+        default=current,
+        key=f"nav_{current}",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    if choice and choice != current:
+        st.session_state.view = choice.lower()
+        st.rerun()
     left, right = st.columns(2)
-    if user["is_guest"]:
-        if left.button("Sign up", icon=":material/person_add:", key="side_signup", width="stretch"):
-            st.session_state.view = "auth"
-            st.session_state.auth_mode = "Create account"
-            st.rerun()
-    else:
-        viewing_profile = st.session_state.get("view") == "profile"
-        label, icon = (
-            ("Chat", ":material/chat:")
-            if viewing_profile
-            else ("Profile", ":material/account_circle:")
-        )
-        if left.button(label, icon=icon, key="side_profile", width="stretch"):
-            st.session_state.view = "chat" if viewing_profile else "profile"
-            st.rerun()
-    if right.button("Sign out", icon=":material/logout:", key="side_signout", width="stretch"):
+    if user["is_guest"] and left.button(
+        "Sign up", icon=":material/person_add:", key="side_signup", width="stretch"
+    ):
+        st.session_state.view = "auth"
+        st.session_state.auth_mode = "Create account"
+        st.rerun()
+    target = right if user["is_guest"] else left
+    if target.button("Sign out", icon=":material/logout:", key="side_signout", width="stretch"):
         sign_out()
 
 
@@ -1091,7 +1119,11 @@ def profile_page(me: dict[str, Any]) -> None:
             + "</div>"
         )
 
-    details, security, danger = st.tabs(["Profile", "Password", "Delete account"])
+    details, plan, security, danger = st.tabs(
+        ["Profile", "Study plan", "Password", "Delete account"]
+    )
+    with plan:
+        study_plan_form(me.get("study") or {})
     with details, st.form("profile_form", border=False):
         zones = timezones()
         tz = user["timezone"] if user["timezone"] in zones else settings.display_timezone
@@ -1181,6 +1213,294 @@ def profile_page(me: dict[str, Any]) -> None:
                 if google_enabled() and google_signed_in():
                     st.logout()
                 st.rerun()
+
+
+# --------------------------------------------------------------------------- quizzes
+STATUS_COLORS = {"Weak": "red", "Improving": "orange", "Strong": "green", "Not enough data": "gray"}
+
+
+def _open_quiz(title: str, mode: str, questions: list[dict[str, Any]], **extra: Any) -> None:
+    st.session_state.quiz = {
+        "title": title,
+        "mode": mode,
+        "questions": questions,
+        "i": 0,
+        "results": [],
+        "checked": None,
+        **extra,
+    }
+    st.session_state.view = "quiz"
+    st.rerun()
+
+
+def start_quiz(doc_id: str, topic: str | None = None) -> None:
+    """Ask the AI for a quiz on one document (optionally one topic), then open it."""
+    token = current_token() or ""
+    with st.spinner("Writing your quiz from the PDF… this takes a few seconds."):
+        try:
+            quiz = get_client().quiz(token, doc_id, topic, end_user_ip())
+        except ApiError as err:
+            handle_api_error(err)
+            st.session_state.flash = str(err)
+            st.rerun()
+    cached_usage.clear()
+    cached_me.clear()
+    title = f"Practise: {topic}" if topic else f"Quiz: {quiz['file']}"
+    _open_quiz(title, "quiz", quiz["questions"], doc_id=doc_id, requested=quiz["requested"])
+
+
+def start_revision() -> None:
+    """Open today's due questions (stored ones: no AI request)."""
+    try:
+        due = get_client().revision(current_token() or "")
+    except ApiError as err:
+        handle_api_error(err)
+        st.session_state.flash = str(err)
+        st.rerun()
+    if not due["questions"]:
+        st.session_state.flash = "Nothing is due today. Nice work!"
+        st.rerun()
+    _open_quiz("Today's revision", "revision", due["questions"])
+
+
+def _when(day: str, in_days: int | None) -> str:
+    """'tomorrow', 'in 3 days' or the date, counted from the user's own today (server side)."""
+    if in_days == 1:
+        return "tomorrow"
+    if in_days is not None and 1 < in_days < 7:
+        return f"in {in_days} days"
+    return day
+
+
+def revision_card(me: dict[str, Any]) -> None:
+    """Exam countdown and today's due questions on the home screen."""
+    study = me.get("study") or {}
+    try:
+        due = cached_revision(current_token() or "")
+    except ApiError:
+        return
+    total, days = int(due.get("due_total", 0)), study.get("days_left")
+    next_due, next_count = due.get("next_due"), int(due.get("next_count") or 0)
+    if not total and days is None and not next_due:
+        return
+    with st.container(border=True, key="revision_card"):
+        cols = st.columns([3, 2], vertical_alignment="center")
+        lines = []
+        if days is not None and days >= 0:
+            exam = study.get("exam") or "your exam"
+            lines.append(f"**{days} days** to {exam}" if days != 1 else f"**1 day** to {exam}")
+        if total:
+            shown = min(total, 10)
+            lines.append(f"Today's revision: **{shown} question{'s' if shown != 1 else ''}** due")
+        elif next_due:
+            when = _when(next_due, due.get("next_in_days"))
+            plural = "s" if next_count != 1 else ""
+            lines.append(
+                f"Today's revision: nothing due. Next: **{when}**, {next_count} question{plural}."
+            )
+        else:
+            lines.append("Today's revision: nothing due. Take a quiz to add questions.")
+        cols[0].markdown("  \n".join(lines))
+        if total and cols[1].button(
+            "Start revision", icon=":material/event_repeat:", type="primary", width="stretch"
+        ):
+            start_revision()
+
+
+def _finish_quiz() -> None:
+    st.session_state.pop("quiz", None)
+    st.session_state.view = "chat"
+    cached_revision.clear()
+    cached_me.clear()
+
+
+def quiz_page() -> None:
+    """One question at a time; the answer and explanation after each attempt; a summary."""
+    quiz = st.session_state.quiz
+    questions, results = quiz["questions"], quiz["results"]
+    st.markdown(f"### {esc(quiz['title'])}")
+    if quiz["i"] >= len(questions):
+        quiz_summary(quiz)
+        return
+    q = questions[quiz["i"]]
+    n = len(questions)
+    st.progress(quiz["i"] / n, text=f"Question {quiz['i'] + 1} of {n} · {q['topic']}")
+    if quiz["mode"] == "quiz" and quiz["i"] == 0 and quiz.get("requested", n) > n:
+        st.caption(f"This PDF supported {n} good questions, so the quiz is shorter.")
+    with st.container(border=True, key=f"qbox_{q['question_id']}"):
+        st.markdown(f"**{q['question']}**")
+        checked = quiz["checked"]
+        choice = st.radio(
+            "Your answer",
+            range(4),
+            format_func=lambda i: f"{'ABCD'[i]}. {q['options'][i]}",
+            index=None if checked is None else checked["chosen"],
+            key=f"pick_{q['question_id']}",
+            disabled=checked is not None,
+            label_visibility="collapsed",
+        )
+        if checked is None:
+            if st.button(
+                "Check answer",
+                type="primary",
+                icon=":material/check:",
+                disabled=choice is None,
+                key=f"check_{q['question_id']}",
+            ):
+                try:
+                    result = get_client().answer(
+                        current_token() or "", q["question_id"], int(choice)
+                    )
+                except ApiError as err:
+                    handle_api_error(err)
+                    st.error(str(err), icon=":material/error:")
+                    return
+                quiz["checked"] = {**result, "chosen": int(choice)}
+                results.append({**result, "chosen": int(choice), "topic": q["topic"]})
+                st.rerun()
+            return
+        right = q["options"][checked["answer_index"]]
+        where = f" (p. {checked['page']})" if checked.get("page") else ""
+        if checked["correct"]:
+            st.success(f"Correct! {checked['explanation']}{where}", icon=":material/check_circle:")
+        else:
+            st.error(
+                f"Not quite. The answer is **{'ABCD'[checked['answer_index']]}. {right}**  \n"
+                f"{checked['explanation']}{where}",
+                icon=":material/cancel:",
+            )
+        last = quiz["i"] == n - 1
+        if st.button(
+            "See results" if last else "Next question",
+            type="primary",
+            icon=":material/flag:" if last else ":material/arrow_forward:",
+            key=f"next_{q['question_id']}",
+        ):
+            quiz["i"] += 1
+            quiz["checked"] = None
+            st.rerun()
+    if st.button("Stop quiz", icon=":material/close:", key="quiz_stop"):
+        _finish_quiz()
+        st.rerun()
+
+
+def quiz_summary(quiz: dict[str, Any]) -> None:
+    """Score, topics missed, and what to do next."""
+    results = quiz["results"]
+    right = sum(1 for r in results if r["correct"])
+    total = len(results) or 1
+    percent = round(100 * right / total)
+    missed: list[str] = []
+    for r in results:
+        if not r["correct"] and r["topic"] not in missed:
+            missed.append(r["topic"])
+    st.html(
+        '<div class="sna-stats">'
+        f'<div class="sna-stat"><b>{right}/{len(results)}</b><span>correct</span></div>'
+        f'<div class="sna-stat"><b>{percent}%</b><span>score</span></div>'
+        f'<div class="sna-stat"><b>{len(missed)}</b><span>topics to revise</span></div></div>'
+    )
+    if missed:
+        st.markdown("**Topics missed:** " + ", ".join(missed))
+        st.caption("Wrong answers come back in tomorrow's revision.")
+    else:
+        st.success("Every answer right. These come back in a few days to lock them in.")
+    cols = st.columns(3)
+    if (
+        missed
+        and quiz.get("doc_id")
+        and cols[0].button(
+            f"Practise {missed[0]}",
+            icon=":material/fitness_center:",
+            type="primary",
+            width="stretch",
+        )
+    ):
+        doc_id = quiz["doc_id"]
+        _finish_quiz()
+        start_quiz(doc_id, missed[0])
+    if cols[1].button("See progress", icon=":material/insights:", width="stretch"):
+        _finish_quiz()
+        st.session_state.view = "progress"
+        st.rerun()
+    if cols[2].button("Back to chat", icon=":material/chat:", width="stretch"):
+        _finish_quiz()
+        st.rerun()
+
+
+def study_plan_form(study: dict[str, Any]) -> None:
+    """Exam, level and exam date: quizzes follow the exam's style; revision stops at the date."""
+    from datetime import date as _date
+
+    with st.form("study_form", border=False):
+        exam = st.text_input(
+            "Exam", value=study.get("exam", ""), max_chars=80, placeholder="e.g. Biology board exam"
+        )
+        level = st.text_input(
+            "Level", value=study.get("level", ""), max_chars=60, placeholder="e.g. Class 12"
+        )
+        current = _date.fromisoformat(study["exam_date"]) if study.get("exam_date") else None
+        exam_date = st.date_input(
+            "Exam date", value=current, min_value=_date.today(), format="DD/MM/YYYY"
+        )
+        if st.form_submit_button("Save study plan", type="primary", icon=":material/save:"):
+            try:
+                get_client().update_study(
+                    current_token() or "",
+                    exam=exam,
+                    level=level,
+                    exam_date=exam_date.isoformat() if exam_date else "",
+                )
+            except ApiError as err:
+                handle_api_error(err)
+                st.error(str(err), icon=":material/error:")
+            else:
+                cached_me.clear()
+                cached_revision.clear()
+                st.session_state.flash = "Study plan saved."
+                st.rerun()
+
+
+def progress_page(me: dict[str, Any] | None) -> None:
+    """Topics from weakest to strongest, each with a Practise button."""
+    st.markdown("### Your progress")
+    try:
+        data = get_client().progress(current_token() or "")
+    except ApiError as err:
+        handle_api_error(err)
+        st.error(str(err), icon=":material/error:")
+        return
+    days = data.get("days_left")
+    if days is not None and days >= 0:
+        st.caption(f":material/event: {days} days to {data.get('exam') or 'your exam'}")
+    if me:
+        revision_card(me)
+    topics = data["topics"]
+    if not topics:
+        st.html(
+            '<div class="sna-empty"><b>No quiz answers yet</b>'
+            "<p>Open a document's ⋮ menu (or notes) and choose <b>Quiz me</b>. Your topics "
+            "show up here, weakest first.</p></div>"
+        )
+        return
+    st.caption(
+        "Weak: under 60% · Improving: 60-79% · Strong: 80% or more · at least 3 answers needed"
+    )
+    for t in topics:
+        with st.container(border=True, key=f"topic_{t['doc_id'][:12]}_{t['topic']}"):
+            cols = st.columns([4, 2], vertical_alignment="center")
+            with cols[0]:
+                st.markdown(f"**{t['topic']}**")
+                st.badge(t["status"], color=STATUS_COLORS.get(t["status"], "gray"))
+                score = f"{t['correct']}/{t['total']} correct ({round(100 * t['accuracy'])}%)"
+                st.caption(f"{score} · {t['file']}")
+            if cols[1].button(
+                "Practise",
+                icon=":material/fitness_center:",
+                key=f"practise_{t['doc_id'][:12]}_{t['topic']}",
+                width="stretch",
+            ):
+                start_quiz(t["doc_id"], t["topic"])
 
 
 # --------------------------------------------------------------------------- chat actions
@@ -1421,8 +1741,15 @@ def main() -> None:
     if flash := st.session_state.pop("flash", None):
         st.toast(flash, icon=":material/check_circle:")
     sidebar(docs, usage, me)
-    if st.session_state.get("view") == "profile" and me and not me["user"]["is_guest"]:
+    view = st.session_state.get("view", "chat")
+    if view == "profile" and me and not me["user"]["is_guest"]:
         profile_page(me)
+        return
+    if view == "quiz" and st.session_state.get("quiz"):
+        quiz_page()
+        return
+    if view == "progress":
+        progress_page(me)
         return
 
     st.session_state.setdefault("messages", [])

@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     notes_max_output_tokens: int = Field(
         default=3000, ge=256, le=8192, description="Length cap for generated study notes."
     )
+    quiz_max_output_tokens: int = Field(
+        default=4000, ge=512, le=8192, description="Length cap for one 10-question quiz (JSON)."
+    )
     notes_max_input_tokens: int = Field(
         default=100_000,
         ge=2_000,

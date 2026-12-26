@@ -56,6 +56,34 @@ class NotesRequest(BaseModel):
     doc_id: str = Field(pattern=DOC_ID_PATTERN, examples=["0" * 64])
 
 
+class QuizRequest(BaseModel):
+    """POST /quiz body: a new quiz on one document, optionally on one topic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(pattern=DOC_ID_PATTERN, examples=["0" * 64])
+    topic: str | None = Field(default=None, min_length=1, max_length=60)
+
+
+class AnswerRequest(BaseModel):
+    """POST /quiz/answer body: the option the student picked (0-3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    chosen: int = Field(ge=0, le=3)
+
+
+class StudyUpdate(BaseModel):
+    """PATCH /me/study body: exam, level and exam date ("" clears the date)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    exam: str | None = Field(default=None, max_length=80)
+    level: str | None = Field(default=None, max_length=60)
+    exam_date: str | None = Field(default=None, pattern=r"^(\d{4}-\d{2}-\d{2})?$")
+
+
 class SourceOut(BaseModel):
     """A citation."""
 

@@ -139,6 +139,38 @@ class ApiClient:
         headers = self._headers(end_user_ip, guest_token)
         return self._request("POST", "/auth/login", json=body, headers=headers).json()
 
+    def quiz(
+        self, token: str, doc_id: str, topic: str | None = None, end_user_ip: str | None = None
+    ) -> dict[str, Any]:
+        """POST /quiz -> {"questions": [...]} (answers are not included)."""
+        body: dict[str, Any] = {"doc_id": doc_id}
+        if topic:
+            body["topic"] = topic
+        headers = self._headers(end_user_ip, token)
+        return self._request("POST", "/quiz", json=body, headers=headers).json()
+
+    def answer(self, token: str, question_id: str, chosen: int) -> dict[str, Any]:
+        """POST /quiz/answer -> {"correct", "answer_index", "explanation", ...}."""
+        body = {"question_id": question_id, "chosen": int(chosen)}
+        return self._request(
+            "POST", "/quiz/answer", json=body, headers=self._headers(None, token)
+        ).json()
+
+    def progress(self, token: str) -> dict[str, Any]:
+        """GET /progress."""
+        return self._request("GET", "/progress", headers=self._headers(None, token)).json()
+
+    def revision(self, token: str) -> dict[str, Any]:
+        """GET /revision."""
+        return self._request("GET", "/revision", headers=self._headers(None, token)).json()
+
+    def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
+        """PATCH /me/study."""
+        body = {k: v for k, v in fields.items() if k in ("exam", "level", "exam_date")}
+        return self._request(
+            "PATCH", "/me/study", json=body, headers=self._headers(None, token)
+        ).json()
+
     def login_google(
         self, id_token: str, end_user_ip: str | None = None, guest_token: str | None = None
     ) -> dict[str, Any]:

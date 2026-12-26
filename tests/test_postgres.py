@@ -243,3 +243,64 @@ def test_accounts_guests_streak_and_scoped_search_on_postgres(
     now[0] += 3 * 24 * 3600
     accounts.purge()  # old auth events and expired sessions go; must not fail on Postgres
     assert accounts.authenticate(token) is None
+
+
+def test_google_identities_and_study_tables_on_postgres(
+    db: Database, pg_settings: Settings
+) -> None:
+    """Google identities, quiz questions, answers, reviews and study plans on Postgres."""
+    import json
+    from datetime import date, timedelta
+
+    from app.accounts import AccountService
+    from app.accounts.google import GoogleIdentity
+    from app.study.service import StudyService
+    from tests.fakes import FakeGenAI
+
+    registry = DocumentRegistry(db)
+    text = " ".join(f"genetics fact {i} is stated in these notes." for i in range(60))
+    add_doc(registry, "g", [text, text.replace("genetics", "enzymes")])
+    accounts = AccountService(registry.db, pg_settings)
+    user, _, created = accounts.login_google(GoogleIdentity("sub-1", "a@gmail.com", "A"))
+    assert created and user.google_email == "a@gmail.com" and not user.has_password
+    accounts.link(user, "g" * 64, "bio.pdf")
+
+    reply = json.dumps(
+        {
+            "questions": [
+                {
+                    "question": f"Which genetics fact number {i} is in the notes?",
+                    "options": [f"Fact {i}", "Other A", "Other B", "Other C"],
+                    "answer_index": 0,
+                    "explanation": "It is stated.",
+                    "topic": "Genetics" if i % 2 else "Enzymes",
+                    "page": 1,
+                }
+                for i in range(6)
+            ]
+        }
+    )
+    from app.llm.gemini import GeminiClient
+    from app.llm.limiter import DailyRequestCounter, QuotaGuard, RateLimiter
+
+    counter = DailyRequestCounter(db, 100)
+    guard = QuotaGuard(RateLimiter(100, 10**7), counter, max_wait=0)
+    llm = GeminiClient(pg_settings, guard, sdk_client=FakeGenAI(reply))
+    day = [date(2027, 3, 1)]
+    study = StudyService(db, pg_settings, registry, lambda: llm, counter, lambda _u: day[0])
+
+    study.update_profile(user, exam="Board exam", level="Class 12", exam_date="2027-03-20")
+    quiz = study.create_quiz(user, "g" * 64, "bio.pdf")
+    assert len(quiz["questions"]) == 6
+    for q in quiz["questions"]:
+        study.answer(user, q["question_id"], 1 if q["topic"] == "Genetics" else 0)
+    statuses = {t["topic"]: t["status"] for t in study.progress(user)["topics"]}
+    assert statuses == {"Genetics": "Weak", "Enzymes": "Strong"}
+    assert (
+        study.topics(user, "g" * 64) == ["Enzymes", "Genetics"]
+        or len(study.topics(user, "g" * 64)) == 2
+    )
+    day[0] += timedelta(days=1)
+    assert study.revision(user)["due_total"] == 3
+    study.forget_document(user, "g" * 64)
+    assert study.progress(user)["topics"] == []

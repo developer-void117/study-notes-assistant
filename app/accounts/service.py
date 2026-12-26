@@ -254,6 +254,10 @@ class AccountService:
             raise AccountError(401, "Please sign in again.")
         return Principal(**dict(row))
 
+    def today(self, principal: Principal) -> date:
+        """Today's date in the user's own timezone (study days follow it)."""
+        return self._today(principal)
+
     def _today(self, principal: Principal) -> date:
         try:
             tz = ZoneInfo(principal.timezone)

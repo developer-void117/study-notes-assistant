@@ -155,6 +155,7 @@ class LocalBackend:
         return {
             "user": principal.public(),
             "stats": None if principal.is_guest else accounts.stats(principal),
+            "study": self.container.study.profile(principal),
             "guest_prompts_left": accounts.guest_prompts_left(principal, end_user_ip),
             "guest_prompt_limit": self.settings.guest_prompt_limit,
         }
@@ -241,6 +242,43 @@ class LocalBackend:
         except Exception:
             log.exception("notes_stream_failed")
             yield {"type": "error", "code": "internal", "message": "Something went wrong."}
+
+    def quiz(
+        self, token: str, doc_id: str, topic: str | None = None, end_user_ip: str | None = None
+    ) -> dict[str, Any]:
+        """A new quiz (same limits as questions; counts as a guest prompt)."""
+        principal = self._principal(token)
+        self._check_rate("ask", self._ask_limits, end_user_ip)
+        try:
+            self.container.accounts.consume_guest_prompt(principal, end_user_ip)
+            return self.container.user_quiz(principal, doc_id, topic)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def answer(self, token: str, question_id: str, chosen: int) -> dict[str, Any]:
+        """Check one answer and schedule its next review."""
+        principal = self._principal(token)
+        try:
+            return self.container.study.answer(principal, question_id, int(chosen))
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def progress(self, token: str) -> dict[str, Any]:
+        """Accuracy per topic, weakest first."""
+        return self.container.study.progress(self._principal(token))
+
+    def revision(self, token: str) -> dict[str, Any]:
+        """Today's due questions (up to 10)."""
+        return self.container.study.revision(self._principal(token))
+
+    def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
+        """Change exam, level or exam date."""
+        principal = self._principal(token)
+        allowed = {k: v for k, v in fields.items() if k in ("exam", "level", "exam_date")}
+        try:
+            return self.container.study.update_profile(principal, **allowed)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
 
     def ask_stream(
         self, token: str, question: str, end_user_ip: str | None = None

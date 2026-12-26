@@ -108,9 +108,16 @@ class LLMClient(ABC):
 
     @abstractmethod
     def generate(
-        self, system: str, prompt: str, max_output_tokens: int | None = None
+        self,
+        system: str,
+        prompt: str,
+        max_output_tokens: int | None = None,
+        json_output: bool = False,
     ) -> LLMResponse:
-        """Return a complete answer (``max_output_tokens`` overrides the default cap)."""
+        """Return a complete answer (``max_output_tokens`` overrides the default cap).
+
+        ``json_output`` asks the model for a JSON reply (the caller still validates it).
+        """
 
     @abstractmethod
     def stream(
