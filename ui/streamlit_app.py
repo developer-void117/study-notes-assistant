@@ -50,6 +50,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ui.local_backend import LocalBackend
 
 LOGO = ROOT / "ui" / "assets" / "logo.svg"
+GOOGLE_G = ROOT / "ui" / "assets" / "google-g.svg"
 USER_AVATAR = ":material/person:"
 BOT_AVATAR = ":material/auto_stories:"
 
@@ -272,16 +273,14 @@ img, video, iframe { max-width: 100%; height: auto; }
 .sna-or::before, .sna-or::after { content: ""; flex: 1; height: 1px; background: var(--sna-line); }
 .sna-perks { display: grid; gap: .3rem; font-size: .82rem; opacity: .8; margin: .4rem 0 0; }
 
-/* Sidebar rows (a document and its menu; guest Sign up / Sign out) stay on one line at
+/* Sidebar rows (a document and its menu) stay on one line at
    every width: Streamlit stacks columns below 640px, which pushed each menu onto its own
    row. The sidebar never scrolls sideways (a swipe could hide its left edge). */
 [data-testid="stSidebarContent"] { overflow-x: hidden; }
-[class*="st-key-docrow_"] [data-testid="stHorizontalBlock"],
-.st-key-side_actions [data-testid="stHorizontalBlock"] {
+[class*="st-key-docrow_"] [data-testid="stHorizontalBlock"] {
   flex-wrap: nowrap !important; gap: .5rem; align-items: center;
 }
-[class*="st-key-docrow_"] [data-testid="stColumn"],
-.st-key-side_actions [data-testid="stColumn"] {
+[class*="st-key-docrow_"] [data-testid="stColumn"] {
   min-width: 0 !important; width: auto !important; flex: 1 1 0 !important;
 }
 [class*="st-key-docrow_"] [data-testid="stColumn"]:last-child { flex: 0 0 auto !important; }
@@ -316,6 +315,29 @@ img, video, iframe { max-width: 100%; height: auto; }
 .st-key-quickstart > div { width: auto !important; max-width: 100%; flex: 0 1 auto; }
 .st-key-quickstart button { max-width: 100%; text-align: left; }
 .st-key-quickstart button p { white-space: normal; }
+
+/* Sign out lives at the bottom of the sidebar (pinned while the library scrolls), in red. */
+[data-testid="stSidebarContent"] { display: flex; flex-direction: column; }
+[data-testid="stSidebarUserContent"] { flex: 1 0 auto; display: flex; flex-direction: column;
+  padding-bottom: .75rem !important; }
+[data-testid="stSidebarUserContent"] > div { flex: 1 0 auto; display: flex;
+  flex-direction: column; }
+[data-testid="stSidebarUserContent"] > div > [data-testid="stVerticalBlock"] { flex: 1 0 auto; }
+[data-testid="stLayoutWrapper"]:has(> .st-key-side_bottom) { margin-top: auto; position: sticky;
+  bottom: 0; z-index: 3; }
+.st-key-side_bottom { background: #F4EEE2; padding: .65rem 0 .2rem;
+  border-top: 1px solid var(--sna-line); }
+.st-key-side_signout button { color: #B3261E; border-color: #E9B8B2; background: #FDF4F2; }
+.st-key-side_signout button:hover, .st-key-side_signout button:focus-visible {
+  color: #8C1D18; border-color: #B3261E; background: #F9E2DE; }
+.st-key-side_signout button:active { background: #F3CFC9; }
+
+/* "Continue with Google": the familiar white, rounded button with Google's G. */
+.st-key-google_login button { background: #FFFFFF !important; color: #1F1F1F !important;
+  border: 1px solid #DADCE0 !important; border-radius: 999px !important; min-height: 46px;
+  font-weight: 500; box-shadow: none; }
+.st-key-google_login button:hover { background: #F8F9FA !important;
+  border-color: #C6C8CC !important; box-shadow: 0 1px 3px rgba(60, 64, 67, .25); }
 
 /* Pop-up messages sit above the message box instead of over the page title. */
 [data-testid="stToastContainer"] { top: auto !important; bottom: 7rem !important; }
@@ -384,6 +406,16 @@ def api_is_up() -> bool:
 
 
 @st.cache_resource(show_spinner=False)
+def google_g_style() -> str:
+    """CSS that puts Google's G in front of "Continue with Google" (a button can't hold an SVG)."""
+    uri = "data:image/svg+xml;base64," + base64.b64encode(GOOGLE_G.read_bytes()).decode()
+    return (
+        '<style>.st-key-google_login button::before { content: ""; flex: none; width: 20px; '
+        f'height: 20px; margin-right: 12px; background: url("{uri}") center / contain no-repeat; }}'
+        "</style>"
+    )
+
+
 def logo_data_uri() -> str:
     """The logo as a data URI, so header HTML needs no static file server."""
     return "data:image/svg+xml;base64," + base64.b64encode(LOGO.read_bytes()).decode()
@@ -536,10 +568,9 @@ def auth_screen(guest_token: str | None = None) -> None:
         if flash := st.session_state.pop("flash", None):
             st.info(flash, icon=":material/info:")
         if google_enabled():
+            st.html(google_g_style())
             if st.button(
                 "Continue with Google",
-                icon=":material/account_circle:",
-                type="primary",
                 key="google_login",
                 width="stretch",
                 help="Signs you in, or creates your account the first time.",
@@ -1088,19 +1119,12 @@ def user_card(me: dict[str, Any] | None) -> None:
     if choice and choice != current:
         st.session_state.view = choice.lower()
         st.rerun()
-    if user["is_guest"]:
-        with st.container(key="side_actions"):
-            left, target = st.columns(2)
-            if left.button(
-                "Sign up", icon=":material/person_add:", key="side_signup", width="stretch"
-            ):
-                st.session_state.view = "auth"
-                st.session_state.auth_mode = "Create account"
-                st.rerun()
-    else:
-        target = st.container()
-    if target.button("Sign out", icon=":material/logout:", key="side_signout", width="stretch"):
-        sign_out()
+    if user["is_guest"] and st.button(
+        "Sign up", icon=":material/person_add:", key="side_signup", width="stretch"
+    ):
+        st.session_state.view = "auth"
+        st.session_state.auth_mode = "Create account"
+        st.rerun()
 
 
 def sidebar(
@@ -1136,6 +1160,12 @@ def sidebar(
             '<div class="sna-foot">Answers use only your uploaded notes. Notes are processed '
             "by an AI service, so please don't upload confidential material.</div>"
         )
+        if me:  # at the bottom, in red, away from everyday buttons
+            with st.container(key="side_bottom"):
+                if st.button(
+                    "Sign out", icon=":material/logout:", key="side_signout", width="stretch"
+                ):
+                    sign_out()
 
 
 # --------------------------------------------------------------------------- profile
