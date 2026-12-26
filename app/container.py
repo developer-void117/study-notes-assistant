@@ -14,7 +14,8 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from app.accounts import AccountService, Principal
+from app.accounts import AccountError, AccountService, Principal
+from app.accounts.google import GoogleTokenError, GoogleVerifier
 from app.config import Settings
 from app.db import Database
 from app.ingestion.indexing import BackgroundIndexer
@@ -174,6 +175,23 @@ class Container:
         return True
 
     # ------------------------------------------------------------------ per-user operations
+    @cached_property
+    def google(self) -> GoogleVerifier:
+        """Verifies Google ID tokens for Sign in with Google (keys fetched on first use)."""
+        return GoogleVerifier(self.settings.google_client_id or "")
+
+    def login_google(
+        self, id_token: str, ip: str | None = None, guest_token: str | None = None
+    ) -> tuple[Principal, str, bool]:
+        """Verify a Google ID token, then sign in (or sign up) and adopt a guest's PDFs."""
+        try:
+            identity = self.google.verify(id_token)
+        except GoogleTokenError as exc:
+            raise AccountError(401, str(exc)) from exc
+        principal, token, created = self.accounts.login_google(identity, ip)
+        self.accounts.adopt_guest(principal, guest_token)
+        return principal, token, created
+
     def purge_expired(self, min_interval: float = 3600.0) -> None:
         """Delete expired guests (and PDFs only they had) at most once per ``min_interval``."""
         now = time.monotonic()

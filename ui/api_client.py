@@ -139,6 +139,14 @@ class ApiClient:
         headers = self._headers(end_user_ip, guest_token)
         return self._request("POST", "/auth/login", json=body, headers=headers).json()
 
+    def login_google(
+        self, id_token: str, end_user_ip: str | None = None, guest_token: str | None = None
+    ) -> dict[str, Any]:
+        """POST /auth/google -> {"token", "user", "created"}."""
+        headers = self._headers(end_user_ip, guest_token)
+        body = {"id_token": id_token}
+        return self._request("POST", "/auth/google", json=body, headers=headers).json()
+
     def start_guest(self, end_user_ip: str | None = None) -> dict[str, Any]:
         """POST /auth/guest -> {"token", "user"}."""
         return self._request("POST", "/auth/guest", headers=self._headers(end_user_ip)).json()

@@ -30,6 +30,7 @@ from functools import lru_cache
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, available_timezones
 
+from app.accounts.google import GoogleIdentity
 from app.accounts.passwords import (
     DUMMY_HASH,
     hash_password,
@@ -92,6 +93,15 @@ _SCHEMA = (
         at   {real} NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_auth_events ON auth_events(kind, key, at)",
+    """CREATE TABLE IF NOT EXISTS identities (
+        provider   TEXT NOT NULL,                -- 'google'
+        subject    TEXT NOT NULL,                -- the provider's stable user id ("sub")
+        user_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        email      TEXT NOT NULL,                -- shown on the profile; never used as a key
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (provider, subject)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_identities_user ON identities(user_id)",
 )
 
 # One fixed statement per activity column: no SQL text is ever built at runtime.
@@ -103,14 +113,22 @@ _ACTIVITY_SQL: dict[str, str] = {
     "uploads": "INSERT INTO activity (user_id, day, uploads) VALUES (?, ?, 1) "
     "ON CONFLICT (user_id, day) DO UPDATE SET uploads = activity.uploads + 1",
 }
+# Fully static SQL (no text is built at runtime); keep the two column lists in step.
 _SELECT_USER = (
-    "SELECT u.user_id, u.kind, u.username, u.display_name, u.timezone, u.daily_goal, "
-    "u.created_at FROM users u WHERE u.user_id = ?"
+    "SELECT "
+    "u.user_id, u.kind, u.username, u.display_name, u.timezone, u.daily_goal, u.created_at, "
+    "CASE WHEN u.password_hash IS NULL THEN 0 ELSE 1 END AS has_password, "
+    "(SELECT i.email FROM identities i WHERE i.user_id = u.user_id AND i.provider = 'google' "
+    "ORDER BY i.created_at LIMIT 1) AS google_email "
+    "FROM users u WHERE u.user_id = ?"
 )
 _SELECT_SESSION = (
-    "SELECT s.last_seen, s.expires_at, u.user_id, u.kind, u.username, u.display_name, "
-    "u.timezone, u.daily_goal, u.created_at FROM sessions s "
-    "JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = ?"
+    "SELECT s.last_seen, s.expires_at, "
+    "u.user_id, u.kind, u.username, u.display_name, u.timezone, u.daily_goal, u.created_at, "
+    "CASE WHEN u.password_hash IS NULL THEN 0 ELSE 1 END AS has_password, "
+    "(SELECT i.email FROM identities i WHERE i.user_id = u.user_id AND i.provider = 'google' "
+    "ORDER BY i.created_at LIMIT 1) AS google_email "
+    "FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = ?"
 )
 
 
@@ -135,6 +153,11 @@ class Principal:
     timezone: str
     daily_goal: int
     created_at: str
+    has_password: bool = True
+    google_email: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "has_password", bool(self.has_password))
 
     @property
     def is_guest(self) -> bool:
@@ -271,16 +294,7 @@ class AccountService:
                         self._now_iso(),
                     ),
                 )
-                first = conn.execute("SELECT COUNT(*) FROM users WHERE kind = 'user'").fetchone()
-                if int(first[0]) == 1:
-                    # The library from before accounts existed belongs to the first account.
-                    conn.execute(
-                        "INSERT INTO user_documents (user_id, doc_id, filename, added_at) "
-                        "SELECT ?, d.doc_id, d.filename, d.ingested_at FROM documents d "
-                        "WHERE NOT EXISTS "
-                        "(SELECT 1 FROM user_documents x WHERE x.doc_id = d.doc_id)",
-                        (user_id,),
-                    )
+                self._adopt_legacy(conn, user_id)
         except self.db.integrity_errors as exc:
             raise AccountError(409, "That username is taken. Please pick another.") from exc
         self._add_event("register", ip_key)
@@ -307,8 +321,8 @@ class AccountService:
                 "SELECT user_id, password_hash FROM users WHERE username = ? AND kind = 'user'",
                 (name,),
             ).fetchone()
-        stored = row["password_hash"] if row is not None else DUMMY_HASH
-        if not verify_password(stored, password[:256]) or row is None:
+        stored = row["password_hash"] if row is not None else None
+        if not verify_password(stored or DUMMY_HASH, password[:256]) or not stored:
             self._add_event("login_fail", user_key, ip_key)
             log.info("login_failed")
             raise AccountError(401, "Wrong username or password.")
@@ -341,6 +355,100 @@ class AccountService:
         self._add_event("guest_start", ip_key)
         token = self._new_session(user_id, self.settings.guest_ttl_hours)
         return self._principal(user_id), token
+
+    def _free_username(self, conn: Any, email: str) -> str:
+        """A valid, unused username derived from the email's local part (``asha.rao7``)."""
+        base = re.sub(r"[^a-z0-9._-]", "", normalize_username(email.split("@")[0]))
+        base = base.strip("._-")[:24] or "student"
+        if len(base) < 3:
+            base = (base + "student")[:24]
+        for n in range(1000):
+            candidate = base if n == 0 else f"{base}{n + 1}"
+            if username_problem(candidate):
+                continue
+            taken = conn.execute("SELECT 1 FROM users WHERE username = ?", (candidate,)).fetchone()
+            if taken is None:
+                return candidate
+        return f"{base[:16]}{uuid.uuid4().hex[:8]}"
+
+    def login_google(
+        self, identity: GoogleIdentity, ip: str | None = None
+    ) -> tuple[Principal, str, bool]:
+        """Sign in with a VERIFIED Google identity; creates the account on first use.
+
+        Returns ``(principal, session token, created)``. The account is found by Google's
+        stable subject id, never by email, so a recycled email can't take over an account.
+        New accounts have no password (they can set one later on the profile page).
+        """
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM identities WHERE provider = 'google' AND subject = ?",
+                (identity.subject,),
+            ).fetchone()
+        if row is not None:
+            with self.db.connect() as conn:  # keep the shown email current
+                conn.execute(
+                    "UPDATE identities SET email = ? WHERE provider = 'google' AND subject = ?",
+                    (identity.email, identity.subject),
+                )
+            log.info("login_ok", method="google")
+            token = self._new_session(row["user_id"], self.settings.session_ttl_hours)
+            return self._principal(row["user_id"]), token, False
+
+        ip_key = self.ip_key(ip)
+        self._throttle(
+            "register",
+            ip_key,
+            self.settings.registrations_per_ip_day,
+            _DAY,
+            "Too many new accounts from this network today.",
+        )
+        user_id = uuid.uuid4().hex
+        display = clean_display_name(identity.name) or identity.email.split("@")[0][:40]
+        for _attempt in range(3):  # a concurrent sign-up may grab the same username
+            try:
+                with self.db.connect() as conn:
+                    name = self._free_username(conn, identity.email)
+                    conn.execute(
+                        "INSERT INTO users (user_id, username, display_name, password_hash, "
+                        "kind, timezone, daily_goal, created_at) "
+                        "VALUES (?, ?, ?, NULL, 'user', ?, 5, ?)",
+                        (user_id, name, display, self.settings.display_timezone, self._now_iso()),
+                    )
+                    conn.execute(
+                        "INSERT INTO identities (provider, subject, user_id, email, created_at) "
+                        "VALUES ('google', ?, ?, ?, ?)",
+                        (identity.subject, user_id, identity.email, self._now_iso()),
+                    )
+                    self._adopt_legacy(conn, user_id)
+                break
+            except self.db.integrity_errors:
+                with self.db.connect() as conn:  # the same Google account, signed up twice?
+                    row = conn.execute(
+                        "SELECT user_id FROM identities WHERE provider = 'google' AND subject = ?",
+                        (identity.subject,),
+                    ).fetchone()
+                if row is not None:
+                    token = self._new_session(row["user_id"], self.settings.session_ttl_hours)
+                    return self._principal(row["user_id"]), token, False
+        else:
+            raise AccountError(409, "Could not create your account. Please try again.")
+        self._add_event("register", ip_key)
+        log.info("account_created", method="google")
+        token = self._new_session(user_id, self.settings.session_ttl_hours)
+        return self._principal(user_id), token, True
+
+    def _adopt_legacy(self, conn: Any, user_id: str) -> None:
+        """The library from before accounts existed belongs to the first account."""
+        first = conn.execute("SELECT COUNT(*) FROM users WHERE kind = 'user'").fetchone()
+        if int(first[0]) == 1:
+            conn.execute(
+                "INSERT INTO user_documents (user_id, doc_id, filename, added_at) "
+                "SELECT ?, d.doc_id, d.filename, d.ingested_at FROM documents d "
+                "WHERE NOT EXISTS "
+                "(SELECT 1 FROM user_documents x WHERE x.doc_id = d.doc_id)",
+                (user_id,),
+            )
 
     def authenticate(self, token: str | None) -> Principal | None:
         """The principal for a session token, or None if it is unknown or expired."""
@@ -422,12 +530,15 @@ class AccountService:
     def change_password(
         self, principal: Principal, current: str, new: str, keep_token: str | None = None
     ) -> None:
-        """Change the password and sign out every other session."""
-        self._check_password(principal, current)
+        """Change (or, for a Google-only account, set) the password; signs out other sessions."""
+        if principal.has_password:
+            self._check_password(principal, current)
+        elif principal.is_guest:
+            raise AccountError(403, "Guests have no password. Create an account first.")
         problem = password_problem(new, principal.username or "")
         if problem:
             raise AccountError(400, problem)
-        if new == current:
+        if principal.has_password and new == current:
             raise AccountError(400, "The new password must be different.")
         with self.db.connect() as conn:
             conn.execute(
@@ -473,10 +584,15 @@ class AccountService:
         """Delete the user and everything linked to them.
 
         Returns the documents no one else has, which the caller deletes for good.
-        Guests need no password; accounts must confirm theirs.
+        Guests need no password; accounts confirm theirs, and accounts without a password
+        (Google sign-in only) confirm by typing their username.
         """
-        if not principal.is_guest:
+        if principal.is_guest:
+            pass
+        elif principal.has_password:
             self._check_password(principal, password or "")
+        elif normalize_username(password or "") != principal.username:
+            raise AccountError(400, "Type your username exactly to confirm.")
         doc_ids = self.doc_ids(principal)
         with self.db.connect() as conn:
             conn.execute("DELETE FROM users WHERE user_id = ?", (principal.user_id,))

@@ -32,6 +32,7 @@ from app.api.schemas import (
     AskResponse,
     DeleteAccountRequest,
     DocumentOut,
+    GoogleLoginRequest,
     HealthResponse,
     IngestResponse,
     LoginRequest,
@@ -157,6 +158,15 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         )
         await run_in_threadpool(container.accounts.adopt_guest, principal, bearer(request))
         return session_payload(principal, token)
+
+    @app.post("/auth/google", dependencies=auth, tags=["accounts"])
+    @limiter.limit(lambda: settings.auth_rate_limit)
+    async def google_login(request: Request, body: GoogleLoginRequest) -> dict[str, Any]:
+        """Sign in or sign up with Google. The ID token is verified here, never trusted."""
+        principal, token, created = await run_in_threadpool(
+            container.login_google, body.id_token, end_user_ip(request), bearer(request)
+        )
+        return {**session_payload(principal, token), "created": created}
 
     @app.post("/auth/guest", dependencies=auth, tags=["accounts"])
     @limiter.limit(lambda: settings.auth_rate_limit)

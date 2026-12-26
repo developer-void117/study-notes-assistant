@@ -118,6 +118,19 @@ class LocalBackend:
         self.container.accounts.adopt_guest(principal, guest_token)
         return self._session(principal, token)
 
+    def login_google(
+        self, id_token: str, end_user_ip: str | None = None, guest_token: str | None = None
+    ) -> dict[str, Any]:
+        """Sign in or up with a Google ID token (verified against Google's keys)."""
+        self._check_rate("auth", self._auth_limits, end_user_ip)
+        try:
+            principal, token, created = self.container.login_google(
+                id_token, end_user_ip, guest_token
+            )
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+        return {**self._session(principal, token), "created": created}
+
     def start_guest(self, end_user_ip: str | None = None) -> dict[str, Any]:
         """Start a guest session (limited prompts, deleted after a day)."""
         self._check_rate("auth", self._auth_limits, end_user_ip)

@@ -32,6 +32,7 @@ uploaded PDF, is untrusted.
 |---|---|---|
 | Quota draining | A bot sends thousands of questions or uploads | Per-IP limits (`/ask` and `/notes` 10/min, 200/day; `/ingest` and `DELETE /documents` 5/min, 20/day) with `Retry-After`, in slowapi (API mode) or the same moving-window limits in the in-process backend (embedded mode); separate app-wide sliding-window RPM/TPM limits and persistent daily caps (below Google's) for answers and embeddings; answer and embedding caches; one upload at a time; "Not found" gate skips Gemini for off-topic questions; optional UI password. |
 | Account takeover | Password guessing, credential stuffing, stolen session token, a leaked database | Passwords hashed with **Argon2id** (argon2-cffi, RFC 9106 low-memory profile, rehash on login when parameters change); at least 8 characters (NIST 800-63B's floor), no composition rules, a block list of common passwords, no username inside. Lockout after 5 failures per username in 15 minutes, and 4× that per IP. Session tokens are 256-bit random values; only their SHA-256 is stored, so a database leak gives no usable sessions. Sessions expire after 12 idle hours and 7 days absolute; changing the password signs out every other session; sign-out deletes the session row. |
+| Forged Google sign-in | Sending a made-up or stolen ID token, or one minted for another app | The backend verifies every Google ID token itself: RS256 signature against Google's JWKS (cached, refetched once on an unknown key id), issuer `accounts.google.com`, audience equal to our `GOOGLE_CLIENT_ID`, expiry with 60 s leeway, and a verified email. Accounts are keyed by Google's `sub`, never the email, so a recycled address can't take over an account. The `/auth/google` route also needs the app's API key and the auth rate limit; new Google accounts count towards the per-IP sign-up limit. The OAuth client secret and cookie secret live only in Streamlit's secrets. |
 | Account enumeration | Probing which usernames exist | Wrong password and unknown user get the same message and take the same time (a dummy Argon2 verify runs for unknown users). Registration does say a name is taken (unavoidable for sign-up) but is limited to 5 accounts per IP per day. |
 | Cross-user data access | Reading, making notes on, or deleting another user's PDF | Every library route checks ownership through the `user_documents` link table; unknown and not-yours look the same (404 / `unknown_document`). Retrieval is scoped to the user's document ids in BM25, Chroma and pgvector, and the retrieval cache key includes that scope. Shared PDFs (same content) are stored once but each user keeps their own file name (BUG-032); a PDF is physically deleted only when its last owner removes it. |
 | Guest abuse | Unlimited free questions by starting new guest sessions | Each guest gets 2 prompts and 1 PDF; a second, per-IP cap (2 guest prompts per IP per 24 h) spans guest sessions; 20 guest sessions per IP per day; guest data is purged after 24 hours or at sign-out. IP addresses are stored only as keyed HMACs, never in plain text. |
@@ -66,8 +67,10 @@ uploaded PDF, is untrusted.
 
 - **Shared AI quota.** Accounts have private libraries, but every user and guest draws on the
   same daily Gemini limits. There is no undo or trash for deletions.
-- **No MFA and no email-based password reset.** Accounts have only a username and password;
-  there is no email on file.
+- **No MFA for password accounts and no email-based password reset.** Google accounts get
+  Google's own protections (including 2-step verification); password accounts have no email
+  on file. An expired Google ID token (after about an hour) needs one more click on
+  "Continue with Google".
 - **A refresh signs you out.** The session token lives only in Streamlit's server-side session
   state (no cookie), which keeps it away from page scripts but means each new browser tab
   needs a sign-in.

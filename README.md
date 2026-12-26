@@ -42,8 +42,8 @@ citations (file + page) for every claim.
 | | |
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
-| Accounts | Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **265** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
+| Tests | **297** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -159,9 +159,35 @@ make ui     # terminal 2: Streamlit on http://localhost:8501
 
 Or with Docker: `docker compose up -d --build`, then open <http://localhost:8501>.
 
+### Optional: "Continue with Google"
+
+The button appears only once Google is configured. It signs people up on their first visit
+and signs them in after that. You need a free Google Cloud OAuth client (no billing or card):
+
+1. <https://console.cloud.google.com> → create a project → **APIs & Services → OAuth consent
+   screen**: choose *External*, fill in the app name and your email, and add yourself under
+   **Test users** (in *Testing* mode only test users can sign in; publish the app to open it
+   to everyone).
+2. **Credentials → Create credentials → OAuth client ID → Web application**. Under
+   **Authorized redirect URIs** add `http://localhost:8501/oauth2callback` and, for the cloud,
+   `https://<your-app>.streamlit.app/oauth2callback`.
+3. Copy [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) to
+   `.streamlit/secrets.toml` (gitignored) and fill in the client id, client secret and a
+   random `cookie_secret`. On Streamlit Community Cloud, paste the same block into Secrets.
+4. In API mode (`make api`), also put `GOOGLE_CLIENT_ID=<the client id>` in `.env`: the API
+   checks that every ID token was issued for this client.
+
+How it works: Streamlit's built-in OpenID Connect login handles the redirect to Google. The
+app then sends Google's signed **ID token** to the backend, which checks the signature
+against Google's published keys, the issuer, that the audience is *this* client, the expiry
+and that the email is verified, before it creates a session. Accounts are keyed by Google's
+stable user id, never the email address. Google accounts have no password until the user
+sets one on the profile page.
+
 ## Using it
 
-- **Sign in, create an account, or continue as a guest.** Guests get 2 free prompts and
+- **Continue with Google, sign in or create an account with a username, or continue as a
+  guest.** Guests get 2 free prompts and
   1 PDF, and their data is deleted after 24 hours. If a guest then creates an account (or
   signs in), their PDF moves into that account. The first account created on an existing
   install adopts the documents that were already there.
@@ -203,6 +229,7 @@ Everything except `/health`, `/usage` and the `/auth/register|login|guest` route
 |---|---|---|
 | `GET /health` | Liveness | unlimited |
 | `POST /auth/register`, `/auth/login` | `{"username", "password"}`; returns a session token. A guest's bearer token, if sent, moves the guest's library into the account | 10/minute, 100/day, plus lockout |
+| `POST /auth/google` | `{"id_token": "..."}`: Google ID token, verified on the server; signs in or creates the account (`created` in the reply) | same as above |
 | `POST /auth/guest` | Starts a guest session (2 prompts, 1 PDF) | same as above, 20 guests per IP per day |
 | `POST /auth/logout` | Ends the session (a guest's data is deleted) | default |
 | `GET /me`, `PATCH /me` | Profile, streak and stats; update name, timezone, daily goal | default |

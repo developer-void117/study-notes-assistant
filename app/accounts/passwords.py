@@ -174,8 +174,10 @@ def hash_password(password: str) -> str:
     return _HASHER.hash(password)
 
 
-def verify_password(stored_hash: str, password: str) -> bool:
-    """True if ``password`` matches; never raises for a bad or foreign hash."""
+def verify_password(stored_hash: str | None, password: str) -> bool:
+    """True if ``password`` matches; never raises for a bad, foreign or missing hash."""
+    if not stored_hash:
+        return False
     try:
         return _HASHER.verify(stored_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):

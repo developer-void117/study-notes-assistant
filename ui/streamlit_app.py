@@ -65,7 +65,22 @@ def load_hosted_secrets() -> int:
         if isinstance(value, str | int | float | bool) and key.upper() not in os.environ:
             os.environ[key.upper()] = str(value)
             copied += 1
+    google = (items.get("auth") or {}).get("google") or {}
+    if google.get("client_id") and "GOOGLE_CLIENT_ID" not in os.environ:
+        os.environ["GOOGLE_CLIENT_ID"] = str(google["client_id"])  # the ID-token audience
+        copied += 1
     return copied
+
+
+def google_enabled() -> bool:
+    """True when Sign in with Google is fully configured ([auth] + [auth.google] secrets)."""
+    if not settings.google_client_id:
+        return False
+    try:
+        auth = st.secrets["auth"]
+        return bool(auth.get("redirect_uri") and auth.get("cookie_secret") and auth.get("google"))
+    except (KeyError, FileNotFoundError, AttributeError):
+        return False
 
 
 if load_hosted_secrets():
@@ -442,6 +457,17 @@ def auth_screen(guest_token: str | None = None) -> None:
         )
         if flash := st.session_state.pop("flash", None):
             st.info(flash, icon=":material/info:")
+        if google_enabled():
+            if st.button(
+                "Continue with Google",
+                icon=":material/account_circle:",
+                type="primary",
+                key="google_login",
+                width="stretch",
+                help="Signs you in, or creates your account the first time.",
+            ):
+                st.login("google")
+            st.html('<div class="sna-or">or use a username</div>')
         default = st.session_state.pop("auth_mode", "Sign in")
         sign_in_tab, sign_up_tab = st.tabs(["Sign in", "Create account"], default=default)
         with sign_in_tab, st.form("signin_form", border=False):
@@ -904,7 +930,51 @@ def sign_out() -> None:
         with contextlib.suppress(ApiError):  # the local sign-out still happens
             get_client().logout(token)
     end_session("You're signed out.")
+    if google_enabled() and google_signed_in():
+        st.logout()  # also clear the Google identity cookie
     st.rerun()
+
+
+def google_signed_in() -> bool:
+    """True while Streamlit holds a Google identity cookie for this browser."""
+    try:
+        return bool(st.user.get("is_logged_in", False))
+    except Exception:  # no auth configured, or a test runner without st.user
+        return False
+
+
+def google_bridge() -> None:
+    """After Google sends the user back: trade the ID token for an app session.
+
+    The ID token is verified by the backend (signature, audience, expiry), never trusted here.
+    A failure (usually an expired token after a page refresh) shows the sign-in screen with
+    a message; "Continue with Google" then gets a fresh token in one click.
+    """
+    if current_token() or not google_enabled() or not google_signed_in():
+        return
+    if st.session_state.get("google_failed"):
+        return
+    id_token = st.user.tokens.get("id") if hasattr(st.user, "tokens") else None
+    if not id_token:
+        st.session_state.google_failed = True
+        st.session_state.flash = (
+            "Google sign-in is missing its ID token. Ask the site owner to set "
+            'expose_tokens = "id" in the [auth] secrets.'
+        )
+        return
+    try:
+        payload = get_client().login_google(str(id_token), end_user_ip())
+    except ApiError as err:
+        st.session_state.google_failed = True
+        st.session_state.flash = f"{err} Please continue with Google again."
+        return
+    name = payload["user"]["display_name"]
+    hello = (
+        f"Welcome, {name}! Your account is ready."
+        if payload.get("created")
+        else f"Welcome back, {name}!"
+    )
+    start_session(payload, hello)
 
 
 def user_card(me: dict[str, Any] | None) -> None:
@@ -997,7 +1067,9 @@ def profile_page(me: dict[str, Any]) -> None:
         '<div class="sna-profile-head">'
         f'<div class="sna-avatar big">{esc(initials(user["display_name"]))}</div>'
         f"<div><h2>{esc(user['display_name'])}</h2>"
-        f"<p>@{esc(user['username'])} · member since {esc(since)}</p></div></div>"
+        f"<p>@{esc(user['username'])} · member since {esc(since)}"
+        + (f" · Google: {esc(user['google_email'])}" if user.get("google_email") else "")
+        + "</p></div></div>"
     )
     if stats:
         streak_card(stats)
@@ -1046,10 +1118,18 @@ def profile_page(me: dict[str, Any]) -> None:
                 cached_me.clear()
                 st.session_state.flash = "Profile saved."
                 st.rerun()
+    has_password = bool(user.get("has_password", True))
     with security, st.form("password_form", border=False, clear_on_submit=True):
-        current = st.text_input(
-            "Current password", type="password", autocomplete="current-password"
-        )
+        if has_password:
+            current = st.text_input(
+                "Current password", type="password", autocomplete="current-password"
+            )
+        else:
+            current = ""
+            st.caption(
+                "You sign in with Google. Set a password to also sign in with your username "
+                f"(@{user['username']})."
+            )
         new = st.text_input(
             "New password",
             type="password",
@@ -1058,7 +1138,8 @@ def profile_page(me: dict[str, Any]) -> None:
         )
         again = st.text_input("Confirm new password", type="password", autocomplete="new-password")
         st.caption("Changing your password signs you out everywhere else.")
-        if st.form_submit_button("Change password", type="primary", icon=":material/key:"):
+        label = "Change password" if has_password else "Set password"
+        if st.form_submit_button(label, type="primary", icon=":material/key:"):
             if new != again:
                 st.error("The new passwords don't match.", icon=":material/error:")
             else:
@@ -1076,7 +1157,12 @@ def profile_page(me: dict[str, Any]) -> None:
             "This deletes your account, your study streak and every PDF that only you have. "
             "It cannot be undone."
         )
-        confirm_pw = st.text_input("Password", type="password", key="del_pw")
+        if has_password:
+            confirm_pw = st.text_input("Password", type="password", key="del_pw")
+        else:
+            confirm_pw = st.text_input(
+                f"Type your username ({user['username']}) to confirm", key="del_pw"
+            )
         sure = st.checkbox("I understand that this cannot be undone", key="del_sure")
         if st.button(
             "Delete my account",
@@ -1092,6 +1178,8 @@ def profile_page(me: dict[str, Any]) -> None:
                 st.error(str(err), icon=":material/error:")
             else:
                 end_session("Your account was deleted.")
+                if google_enabled() and google_signed_in():
+                    st.logout()
                 st.rerun()
 
 
@@ -1312,6 +1400,7 @@ def main() -> None:
         )
         st.stop()
 
+    google_bridge()
     token = current_token()
     if not token or st.session_state.get("view") == "auth":
         auth_screen(guest_token=token)

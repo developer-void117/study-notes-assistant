@@ -253,3 +253,31 @@ def test_delete_needs_checkbox_and_confirm_not_one_click(
     assert not at.exception
     assert registry.get_document(doc_id) is None
     assert "delete_request" not in at.session_state
+
+
+def test_google_button_only_when_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    assert not any(b.label == "Continue with Google" for b in at.button)  # no dead button
+
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data"))
+    at.secrets["auth"] = {
+        "redirect_uri": "http://localhost:8501/oauth2callback",
+        "cookie_secret": "x" * 32,
+        "expose_tokens": "id",
+        "google": {
+            "client_id": "1234-test.apps.googleusercontent.com",
+            "client_secret": "not-a-real-secret",
+            "server_metadata_url": "https://accounts.google.com/.well-known/openid-configuration",
+        },
+    }
+    try:
+        at.run()
+        assert not at.exception
+        assert any(b.label == "Continue with Google" for b in at.button)
+        assert [t.label for t in at.tabs] == ["Sign in", "Create account"]  # passwords still work
+    finally:
+        os.environ.pop("GOOGLE_CLIENT_ID", None)

@@ -140,6 +140,14 @@ class RegisterRequest(BaseModel):
     display_name: str | None = Field(default=None, max_length=80)
 
 
+class GoogleLoginRequest(BaseModel):
+    """POST /auth/google body: the Google ID token from the UI's OpenID Connect login."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_token: str = Field(min_length=20, max_length=8192)
+
+
 class LoginRequest(BaseModel):
     """POST /auth/login body."""
 

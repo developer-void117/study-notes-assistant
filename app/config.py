@@ -167,6 +167,11 @@ class Settings(BaseSettings):
     ask_rate_limit: str = "10/minute;200/day"
     ingest_rate_limit: str = "5/minute;20/day"
     auth_rate_limit: str = "10/minute;100/day"  # sign in, sign up, guest start (per IP)
+    google_client_id: str | None = Field(
+        default=None,
+        description="OAuth client id for Sign in with Google (also the ID-token audience). "
+        "On Streamlit it is read from [auth.google] client_id in secrets.toml.",
+    )
 
     # --- Accounts (users, guests, sessions, study streaks) ---
     guest_prompt_limit: int = Field(
@@ -223,7 +228,9 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_json: bool = False
 
-    @field_validator("gemini_thinking_budget", "database_url", "ui_password", mode="before")
+    @field_validator(
+        "gemini_thinking_budget", "database_url", "ui_password", "google_client_id", mode="before"
+    )
     @classmethod
     def _empty_means_none(cls, value: object) -> object:
         """An empty value in .env (``GEMINI_THINKING_BUDGET=``) means "not set"."""
