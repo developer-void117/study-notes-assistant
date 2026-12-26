@@ -8,7 +8,7 @@ per request.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
@@ -22,6 +22,7 @@ from app.ingestion.indexing import BackgroundIndexer
 from app.ingestion.loader import sanitize_filename
 from app.ingestion.pipeline import IngestionPipeline, IngestResult
 from app.ingestion.registry import DocumentRegistry
+from app.ingestion.vision import PageVision
 from app.llm.base import LLMClient, LLMError
 from app.llm.cache import AnswerCache
 from app.llm.embeddings import EmbeddingCache, GeminiEmbedder
@@ -148,12 +149,21 @@ class Container:
     @cached_property
     def pipeline(self) -> IngestionPipeline:
         """Synchronous ingestion (CLI, eval): returns once the vectors are built."""
-        return IngestionPipeline(self.settings, self.registry, indexers=[self.vector_store])
+        return IngestionPipeline(
+            self.settings, self.registry, indexers=[self.vector_store], vision=self.vision
+        )
 
     @cached_property
     def background_pipeline(self) -> IngestionPipeline:
         """Ingestion for the API / UI: keyword-searchable at once, vectors in the background."""
-        return IngestionPipeline(self.settings, self.registry, background=self.indexer)
+        return IngestionPipeline(
+            self.settings, self.registry, background=self.indexer, vision=self.vision
+        )
+
+    @cached_property
+    def vision(self) -> PageVision:
+        """Reads picture pages at upload (limiter, daily counter and cache like answers)."""
+        return PageVision(self.settings, self.make_llm, self.answer_cache)
 
     def delete_document(self, doc_id: str) -> bool:
         """Delete a document everywhere: indexing job, vectors, chunks, stored PDF.
@@ -271,10 +281,22 @@ class Container:
         for doc_id in self.accounts.delete_account(principal, password):
             self.delete_document(doc_id)
 
-    def user_ask(self, principal: Principal, question: str) -> Iterator[dict[str, object]]:
-        """Answer events, searching only this user's library."""
+    def user_ask(
+        self,
+        principal: Principal,
+        question: str,
+        focus: Sequence[str] = (),
+        history: Sequence[tuple[str, str]] = (),
+    ) -> Iterator[dict[str, object]]:
+        """Answer events, searching only this user's library.
+
+        ``focus`` (documents the chat is about) is trimmed to the user's own documents
+        here, so a guessed id from another library is simply ignored.
+        """
         self.accounts.record_activity(principal, "questions")
-        events = self.rag.stream_answer(question, doc_ids=self.accounts.doc_ids(principal))
+        owned = self.accounts.doc_ids(principal)
+        mine = [d for d in focus if d in set(owned)]
+        events = self.rag.stream_answer(question, doc_ids=owned, focus=mine, history=history)
         return self._own_names(principal, events)
 
     def _own_names(

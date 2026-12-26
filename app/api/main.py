@@ -285,11 +285,11 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         await run_in_threadpool(container.accounts.consume_guest_prompt, user, end_user_ip(request))
         if body.stream:
             return StreamingResponse(
-                _safe_events(lambda: container.user_ask(user, body.question)),
+                _safe_events(lambda: container.user_ask(user, body.question, *_chat(body))),
                 media_type=NDJSON,
                 headers={"X-Accel-Buffering": "no"},  # nginx/caddy: do not buffer the stream
             )
-        result = await run_in_threadpool(_collect_answer, container, user, body.question)
+        result = await run_in_threadpool(_collect_answer, container, user, body)
         payload = AskResponse(
             answer=result.answer,
             status=result.status,
@@ -411,11 +411,18 @@ def _retry_after(container: Container, code: str | None, retry_after: float | No
     return max(1, int(retry_after or 30))
 
 
-def _collect_answer(container: Container, user: Principal, question: str) -> Any:
+def _chat(body: AskRequest) -> tuple[list[str], list[tuple[str, str]]]:
+    """The conversation context of an /ask request: focus documents and recent turns."""
+    return body.focus, [(t.role, t.text) for t in body.history]
+
+
+def _collect_answer(container: Container, user: Principal, body: AskRequest) -> Any:
     """Non-streaming /ask: the same answer, collected from the user-scoped stream."""
     container.accounts.record_activity(user, "questions")
-    doc_ids = container.accounts.doc_ids(user)
-    return container.rag.answer(question, doc_ids=doc_ids)
+    owned = container.accounts.doc_ids(user)
+    focus, history = _chat(body)
+    mine = [d for d in focus if d in set(owned)]
+    return container.rag.answer(body.question, doc_ids=owned, focus=mine, history=history)
 
 
 def _safe_events(events: Callable[[], Iterator[dict[str, Any]]]) -> Iterator[bytes]:

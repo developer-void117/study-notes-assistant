@@ -25,13 +25,44 @@ def clean_question(value: str) -> str:
     return value.strip()
 
 
+DOC_ID_PATTERN = r"^[0-9a-f]{64}$"  # sha256 of the PDF bytes
+_TURN_CHARS = 1500  # a long answer only needs its gist to resolve "it" / "the second one"
+
+
+class ChatTurn(BaseModel):
+    """One earlier message, sent with a question so follow-ups make sense."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=_HARD_CAP)
+
+    @field_validator("text")
+    @classmethod
+    def _clean_text(cls, value: str) -> str:
+        return clean_question(value)[:_TURN_CHARS]
+
+
 class AskRequest(BaseModel):
-    """POST /ask body."""
+    """POST /ask body.
+
+    ``focus``: documents the conversation is about (just attached, or cited in the last
+    answer). ``history``: the last few messages, oldest first. Both are optional.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(max_length=_HARD_CAP, examples=["What is a context switch?"])
     stream: bool = True
+    focus: list[str] = Field(default_factory=list, max_length=10)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=12)
+
+    @field_validator("focus")
+    @classmethod
+    def _validate_focus(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(DOC_ID_PATTERN, d) for d in value):
+            raise ValueError("Each focus entry must be a document id.")
+        return list(dict.fromkeys(value))
 
     @field_validator("question")
     @classmethod
@@ -43,9 +74,6 @@ class AskRequest(BaseModel):
         if len(cleaned) > limit:
             raise ValueError(f"Question must be at most {limit} characters.")
         return cleaned
-
-
-DOC_ID_PATTERN = r"^[0-9a-f]{64}$"  # sha256 of the PDF bytes
 
 
 class NotesRequest(BaseModel):
@@ -117,6 +145,8 @@ class IngestResponse(BaseModel):
     num_chunks: int
     seconds: float
     indexing: bool = False
+    pages_read: int = 0
+    pages_unread: int = 0
 
 
 class DocumentOut(BaseModel):

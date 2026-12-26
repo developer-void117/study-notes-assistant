@@ -23,7 +23,7 @@ citations (file + page). Python 3.11.
 |------------|---------------------|-------|
 | Config     | `app/config.py`     | pydantic-settings, reads `.env`. The only place settings are read. |
 | Logging    | `app/logging_config.py` | structlog, JSON or console; secrets are redacted by a processor. |
-| Ingestion  | `app/ingestion/`    | pypdf loader, ~500-token chunker (50 overlap), content-hash skip. |
+| Ingestion  | `app/ingestion/`    | pypdf loader, chunker, content-hash skip; `vision.py` has the AI transcribe picture pages (limiter + counter + cache). |
 | Storage    | `app/db.py`         | One SQL layer: SQLite files locally, pooled Postgres when `DATABASE_URL` is set (Neon). Write SQL both accept. |
 | Retrieval  | `app/retrieval/`    | Vectors (Chroma locally, pgvector in the cloud; Gemini embeddings) + BM25 → RRF fusion → similarity gate. |
 | LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |

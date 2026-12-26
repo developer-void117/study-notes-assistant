@@ -35,3 +35,31 @@ def make_encrypted_pdf() -> bytes:
     buf = io.BytesIO()
     writer.write(buf)
     return buf.getvalue()
+
+
+def make_image_pdf(pages: list[str | None], footer: str = "") -> bytes:
+    """PDF whose pages are pictures: a small image plus an optional thin text ``footer``.
+
+    ``None`` makes an ordinary text page with that much real text instead (mixed PDFs).
+    Mirrors notes exported as page images, where pypdf only sees the footer.
+    """
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+
+    picture = Image.new("RGB", (40, 40), (120, 90, 60))
+    buf = io.BytesIO()
+    pdf = canvas.Canvas(buf, pagesize=A4)
+    _, height = A4
+    for text in pages:
+        if text is None:
+            pdf.drawImage(ImageReader(picture), 50, height - 300, 200, 200)
+            if footer:
+                pdf.drawString(50, 30, footer)
+        else:
+            y = height - 60
+            for line in textwrap.wrap(text, 90):
+                pdf.drawString(50, y, line)
+                y -= 14
+        pdf.showPage()
+    pdf.save()
+    return buf.getvalue()

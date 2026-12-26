@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -39,7 +39,7 @@ from app.rag.prompt import (
     is_not_found,
 )
 from app.retrieval.models import RankedChunk
-from app.retrieval.retriever import Retriever
+from app.retrieval.retriever import RetrievalResult, Retriever
 
 log = get_logger(__name__)
 
@@ -114,6 +114,27 @@ def _cited(answer: str, sources: list[Source]) -> list[Source]:
     return [sources[n - 1] for n in numbers] if numbers else sources
 
 
+def about_other_documents(result: RetrievalResult, focus: Sequence[str], threshold: float) -> bool:
+    """True when the best match is a confident hit in a PDF outside the conversation's focus
+    and nothing inside the focus is relevant: the student changed the subject."""
+    scored = [r for r in result.chunks if r.score is not None]
+    if not scored:
+        return False
+    best = max(scored, key=lambda r: r.score or 0.0)
+    if best.chunk.doc_id in focus or (best.score or 0.0) < threshold:
+        return False
+    return not any(r.chunk.doc_id in focus and (r.score or 0.0) >= threshold for r in scored)
+
+
+def search_query(question: str, history: Sequence[tuple[str, str]]) -> str:
+    """What to search for: a short follow-up ("and the second one?") carries no topic of its
+    own, so the student's previous question is added to it."""
+    if len(question.split()) > 12:
+        return question
+    previous = next((text for role, text in reversed(history) if role == "user"), "")
+    return f"{previous[:500]}\n{question}" if previous else question
+
+
 class RAGService:
     """Answers questions from the user's notes with citations."""
 
@@ -158,43 +179,82 @@ class RAGService:
 
     # ------------------------------------------------------------------ streaming
     def stream_answer(
-        self, question: str, doc_ids: Collection[str] | None = None
+        self,
+        question: str,
+        doc_ids: Collection[str] | None = None,
+        focus: Sequence[str] = (),
+        history: Sequence[tuple[str, str]] = (),
     ) -> Iterator[Event]:
         """Yield answer events for ``question`` (see module docstring).
 
         ``doc_ids`` limits the search to one user's library; None searches everything
-        (CLI and eval).
+        (CLI and eval). ``focus`` are the documents the conversation is about (just
+        attached, or cited in the last answer): when they fit, the model reads them whole
+        and the relevance gate is skipped, so "help me with this" or "explain question 3"
+        works without a search. ``history`` is the recent chat as ``(role, text)`` pairs,
+        used to resolve references ("it", "the second one") and to sharpen the search.
         """
         started = time.perf_counter()
-        try:
-            if doc_ids is None:
-                result = self.retriever.search(question)  # embeds the question via Gemini
-            else:
-                result = self.retriever.search(question, doc_ids=doc_ids)
-        except LLMError as exc:
-            yield self._error(exc)
-            return
-        threshold = self.settings.relevance_threshold
-        if not result.passes(threshold):
-            log.info("answer_not_found", top_score=result.top_score, threshold=threshold)
-            yield {"type": "sources", "sources": []}
-            yield {"type": "delta", "text": NOT_FOUND_MESSAGE}
-            yield self._done("not_found", False, [], {}, started)
-            return
+        turns = self.settings.chat_history_turns
+        history = [(r, t) for r, t in history][-turns:] if turns else []
+        allowed = None if doc_ids is None else set(doc_ids)
+        focus_ids = [d for d in dict.fromkeys(focus) if allowed is None or d in allowed]
 
-        chunks = result.chunks[: self.settings.context_top_k]
-        whole = self._whole_documents(chunks)
-        if whole is None:  # passages only (no registry, turned off, or nothing fits)
-            entries = [_chunk_entry(r) for r in chunks]
-            used_ids = [c.chunk.chunk_id for c in chunks]
-            max_out = self.settings.gemini_max_output_tokens
-        else:
-            entries, used_ids = whole
+        threshold = self.settings.relevance_threshold
+        query = search_query(question, history)
+        result: RetrievalResult | None = None
+        if focus_ids and allowed is not None and len(allowed) > len(focus_ids):
+            # Is the question really about another PDF in the library? One search (an
+            # embedding request, not an answer) tells; it is reused below when needed.
+            try:
+                result = self.retriever.search(query, doc_ids=allowed)
+            except LLMError:
+                result = None  # the focus still works without it
+            if result is not None and about_other_documents(result, focus_ids, threshold):
+                log.info("focus_dropped", documents=len(focus_ids))
+                focus_ids = []
+
+        whole = self._documents_whole(focus_ids) if focus_ids else None
+        if whole is not None and len(whole[2]) == len(focus_ids):
+            entries, used_ids, _ = whole
             max_out = self.settings.full_doc_max_output_tokens
+            log.info("answer_from_focus", documents=len(focus_ids))
+        else:
+            scope: Collection[str] | None = focus_ids or doc_ids
+            if result is None or focus_ids:
+                try:
+                    if scope is None:
+                        result = self.retriever.search(query)  # embeds the question via Gemini
+                    else:
+                        result = self.retriever.search(query, doc_ids=scope)
+                except LLMError as exc:
+                    yield self._error(exc)
+                    return
+            # The student pointed at these documents: answer from them even on a weak match.
+            relevant = bool(result.chunks) if focus_ids else result.passes(threshold)
+            if not relevant:
+                log.info("answer_not_found", top_score=result.top_score, threshold=threshold)
+                yield {"type": "sources", "sources": []}
+                yield {"type": "delta", "text": NOT_FOUND_MESSAGE}
+                yield self._done("not_found", False, [], {}, started)
+                return
+
+            chunks = result.chunks[: self.settings.context_top_k]
+            found = self._whole_documents(chunks)
+            if found is None:  # passages only (no registry, turned off, or nothing fits)
+                entries = [_chunk_entry(r) for r in chunks]
+                used_ids = [c.chunk.chunk_id for c in chunks]
+                max_out = self.settings.gemini_max_output_tokens
+            else:
+                entries, used_ids = found
+                max_out = self.settings.full_doc_max_output_tokens
         sources = _entry_sources(entries)
         yield {"type": "sources", "sources": [asdict(s) for s in sources]}
 
-        key = AnswerCache.make_key(question, used_ids, self.settings.gemini_model, PROMPT_VERSION)
+        key_text = question
+        if history:  # the same words can mean something else after another conversation
+            key_text += "\n\n" + "\n".join(f"{r}: {t}" for r, t in history)
+        key = AnswerCache.make_key(key_text, used_ids, self.settings.gemini_model, PROMPT_VERSION)
         hit = self._from_cache(key, started)
         if hit:
             yield from hit
@@ -208,7 +268,7 @@ class RAGService:
             if hit:
                 yield from hit
                 return
-            yield from self._generate(question, entries, sources, key, started, max_out)
+            yield from self._generate(question, entries, sources, key, started, max_out, history)
         finally:
             if acquired:
                 self._release_flight(key, lock)
@@ -234,10 +294,26 @@ class RAGService:
         the per-minute budget); one that doesn't fit is represented by its retrieved chunks.
         Returns ``(entries, chunk ids used)`` or None when no whole document fits.
         """
-        if not self.settings.answer_full_documents or self.registry is None or not top:
+        if not top:
+            return None
+        whole = self._documents_whole(list(dict.fromkeys(r.chunk.doc_id for r in top)))
+        if whole is None:
+            return None
+        entries, used_ids, included = whole
+        for r in top:  # passages from documents too large to send whole
+            if r.chunk.doc_id not in included:
+                entries.append(_chunk_entry(r))
+                used_ids.append(r.chunk.chunk_id)
+        return entries, used_ids
+
+    def _documents_whole(self, order: list[str]) -> tuple[list[_Entry], list[str], set[str]] | None:
+        """Every page of these documents, in order, while they fit the token budget.
+
+        Returns ``(entries, chunk ids, documents included)``, or None when none fits.
+        """
+        if not self.settings.answer_full_documents or self.registry is None or not order:
             return None
         budget = min(self.settings.full_doc_max_tokens, int(self.settings.gemini_tpm * 0.6))
-        order = list(dict.fromkeys(r.chunk.doc_id for r in top))
         entries: list[_Entry] = []
         used_ids: list[str] = []
         included: set[str] = set()
@@ -262,14 +338,10 @@ class RAGService:
             )
         if not included:
             return None
-        for r in top:  # passages from documents too large to send whole
-            if r.chunk.doc_id not in included:
-                entries.append(_chunk_entry(r))
-                used_ids.append(r.chunk.chunk_id)
         log.info(
             "answer_whole_documents", documents=len(included), sources=len(entries), tokens=spent
         )
-        return entries, used_ids
+        return entries, used_ids, included
 
     def _generate(
         self,
@@ -279,11 +351,14 @@ class RAGService:
         key: str,
         started: float,
         max_output_tokens: int | None = None,
+        history: Sequence[tuple[str, str]] = (),
     ) -> Iterator[Event]:
         if self.counter.is_exhausted():
             yield self._error(LLMQuotaExhaustedError(self.counter.limit_message()))
             return
-        prompt = build_context_prompt(question, [(e.file, e.page, e.text) for e in entries])
+        prompt = build_context_prompt(
+            question, [(e.file, e.page, e.text) for e in entries], history
+        )
         max_out = (
             max_output_tokens
             if max_output_tokens and max_output_tokens != self.settings.gemini_max_output_tokens
@@ -450,11 +525,17 @@ class RAGService:
         }
 
     # ------------------------------------------------------------------ non-streaming
-    def answer(self, question: str, doc_ids: Collection[str] | None = None) -> AnswerResult:
+    def answer(
+        self,
+        question: str,
+        doc_ids: Collection[str] | None = None,
+        focus: Sequence[str] = (),
+        history: Sequence[tuple[str, str]] = (),
+    ) -> AnswerResult:
         """Collect :meth:`stream_answer` into one result."""
         parts: list[str] = []
         result = AnswerResult(answer="", status="error")
-        for event in self.stream_answer(question, doc_ids):
+        for event in self.stream_answer(question, doc_ids, focus, history):
             kind = event["type"]
             if kind == "delta":
                 parts.append(event["text"])

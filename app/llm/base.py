@@ -113,10 +113,14 @@ class LLMClient(ABC):
         prompt: str,
         max_output_tokens: int | None = None,
         json_output: bool = False,
+        pdf: bytes | None = None,
+        pdf_pages: int = 0,
     ) -> LLMResponse:
         """Return a complete answer (``max_output_tokens`` overrides the default cap).
 
         ``json_output`` asks the model for a JSON reply (the caller still validates it).
+        ``pdf`` attaches a PDF the model reads as pages (text and images); ``pdf_pages`` is
+        its page count, for the token estimate.
         """
 
     @abstractmethod

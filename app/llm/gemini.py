@@ -44,6 +44,9 @@ _DURATION = re.compile(r"^\s*([\d.]+)s\s*$")
 _THINKING_BUDGET_MODELS = re.compile(r"^(models/)?gemini-2\.5-", re.IGNORECASE)
 
 
+PDF_PAGE_TOKENS = 600  # upper bound per attached PDF page, for the TPM estimate
+
+
 def supports_thinking_budget(model: str) -> bool:
     """True if ``model`` accepts ``ThinkingConfig(thinking_budget=...)``."""
     return bool(_THINKING_BUDGET_MODELS.match(model.strip()))
@@ -278,15 +281,27 @@ class GeminiClient(GeminiBase, LLMClient):
         prompt: str,
         max_output_tokens: int | None = None,
         json_output: bool = False,
+        pdf: bytes | None = None,
+        pdf_pages: int = 0,
     ) -> LLMResponse:
-        """One-shot generation with quota protection and retries."""
+        """One-shot generation with quota protection and retries.
+
+        With ``pdf``, the document is sent inline and the model reads its pages (Gemini bills
+        each page as an image of ~258 tokens plus any text; the estimate allows 600).
+        """
         estimate = self.estimate_tokens(system, prompt, max_output_tokens)
+        contents: Any = prompt
+        if pdf is not None:
+            from google.genai import types
+
+            estimate += max(1, pdf_pages) * PDF_PAGE_TOKENS
+            contents = [types.Part.from_bytes(data=pdf, mime_type="application/pdf"), prompt]
         config = self._config(system, max_output_tokens, json_output)
         for attempt in self._attempts(estimate):
             started = time.perf_counter()
             try:
                 response = self._client.models.generate_content(
-                    model=self.model, contents=prompt, config=config
+                    model=self.model, contents=contents, config=config
                 )
             except Exception as exc:
                 self._handle_failure(exc, attempt)

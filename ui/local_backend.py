@@ -281,13 +281,19 @@ class LocalBackend:
             raise self._account_error(exc) from exc
 
     def ask_stream(
-        self, token: str, question: str, end_user_ip: str | None = None
+        self,
+        token: str,
+        question: str,
+        end_user_ip: str | None = None,
+        focus: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Answer events, exactly like the API's NDJSON stream."""
         principal = self._principal(token)
         self._check_rate("ask", self._ask_limits, end_user_ip)
         try:
-            clean = AskRequest(question=question).question
+            request = AskRequest(question=question, focus=focus or [], history=history or [])
+            clean = request.question
         except ValidationError as exc:
             message = exc.errors()[0].get("msg", "That request was not valid.")
             raise ApiError(422, str(message).removeprefix("Value error, ")) from exc
@@ -296,7 +302,8 @@ class LocalBackend:
         except AccountError as exc:
             raise self._account_error(exc) from exc
         try:
-            yield from self.container.user_ask(principal, clean)
+            turns = [(t.role, t.text) for t in request.history]
+            yield from self.container.user_ask(principal, clean, request.focus, turns)
         except Exception:
             log.exception("stream_failed")
             yield {"type": "error", "code": "internal", "message": "Something went wrong."}

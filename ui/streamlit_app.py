@@ -21,6 +21,7 @@ import hmac
 import html
 import ipaddress
 import os
+import re
 import sys
 import time
 from collections.abc import Iterator
@@ -352,6 +353,18 @@ def end_user_ip() -> str | None:
 def esc(value: object) -> str:
     """HTML-escape any value shown inside custom markup (names, file names, snippets)."""
     return html.escape(str(value), quote=True)
+
+
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|$~])")
+
+
+def md(value: object) -> str:
+    """Show AI-written text literally in Markdown widgets (quiz questions, options, topics).
+
+    Without this, ``grep '\\..*$'`` loses its backslash and ``$...$`` turns into maths,
+    which changes the meaning of code answers.
+    """
+    return _MD_SPECIAL.sub(r"\\\1", str(value))
 
 
 def short_date(iso: str, fmt: str = "%b %d") -> str:
@@ -1039,7 +1052,11 @@ def user_card(me: dict[str, Any] | None) -> None:
 def sidebar(
     docs: list[dict[str, Any]], usage: dict[str, Any] | None, me: dict[str, Any] | None
 ) -> None:
-    """Account, new chat, the library (with per-document actions) and today's usage."""
+    """Account, new chat and the library (with per-document actions).
+
+    The daily AI limits are still enforced (and explained when reached); they're just not
+    shown as a counter any more.
+    """
     with st.sidebar:
         user_card(me)
         if st.button(
@@ -1061,18 +1078,6 @@ def sidebar(
         else:
             st.caption("No documents yet. Attach PDFs with **+** in the message box.")
 
-        st.html('<div class="sna-side-title" style="margin-top:1rem">Today&rsquo;s usage</div>')
-        if usage:
-            used, limit = usage["requests_used"], max(1, usage["requests_limit"])
-            st.metric("AI answers left today (whole app)", usage["requests_remaining"])
-            st.progress(min(1.0, used / limit), text=f"{used} of {limit} used")
-            e_used, e_limit = usage["embed_requests_used"], max(1, usage["embed_requests_limit"])
-            st.progress(
-                min(1.0, e_used / e_limit), text=f"Uploads & search · {e_used} of {e_limit}"
-            )
-            st.caption(f":material/schedule: Resets {usage['reset_at_display']}")
-        else:
-            st.caption("Usage is unavailable right now.")
         st.html(
             '<div class="sna-foot">Answers use only your uploaded notes. Notes are processed '
             "by an AI service, so please don't upload confidential material.</div>"
@@ -1316,22 +1321,26 @@ def quiz_page() -> None:
     """One question at a time; the answer and explanation after each attempt; a summary."""
     quiz = st.session_state.quiz
     questions, results = quiz["questions"], quiz["results"]
-    st.markdown(f"### {esc(quiz['title'])}")
+    top = st.columns([5, 1], vertical_alignment="center")
+    top[0].markdown(f"### {esc(quiz['title'])}")
+    if top[1].button("Exit", icon=":material/close:", key="quiz_exit", width="stretch"):
+        _finish_quiz()  # answers given so far are already saved
+        st.rerun()
     if quiz["i"] >= len(questions):
         quiz_summary(quiz)
         return
     q = questions[quiz["i"]]
     n = len(questions)
-    st.progress(quiz["i"] / n, text=f"Question {quiz['i'] + 1} of {n} · {q['topic']}")
+    st.progress(quiz["i"] / n, text=f"Question {quiz['i'] + 1} of {n} · {md(q['topic'])}")
     if quiz["mode"] == "quiz" and quiz["i"] == 0 and quiz.get("requested", n) > n:
         st.caption(f"This PDF supported {n} good questions, so the quiz is shorter.")
     with st.container(border=True, key=f"qbox_{q['question_id']}"):
-        st.markdown(f"**{q['question']}**")
+        st.markdown(f"**{md(q['question'])}**")
         checked = quiz["checked"]
         choice = st.radio(
             "Your answer",
             range(4),
-            format_func=lambda i: f"{'ABCD'[i]}. {q['options'][i]}",
+            format_func=lambda i: f"{'ABCD'[i]}. {md(q['options'][i])}",
             index=None if checked is None else checked["chosen"],
             key=f"pick_{q['question_id']}",
             disabled=checked is not None,
@@ -1360,11 +1369,13 @@ def quiz_page() -> None:
         right = q["options"][checked["answer_index"]]
         where = f" (p. {checked['page']})" if checked.get("page") else ""
         if checked["correct"]:
-            st.success(f"Correct! {checked['explanation']}{where}", icon=":material/check_circle:")
+            st.success(
+                f"Correct! {md(checked['explanation'])}{where}", icon=":material/check_circle:"
+            )
         else:
             st.error(
-                f"Not quite. The answer is **{'ABCD'[checked['answer_index']]}. {right}**  \n"
-                f"{checked['explanation']}{where}",
+                f"Not quite. The answer is **{'ABCD'[checked['answer_index']]}. {md(right)}**  \n"
+                f"{md(checked['explanation'])}{where}",
                 icon=":material/cancel:",
             )
         last = quiz["i"] == n - 1
@@ -1377,9 +1388,6 @@ def quiz_page() -> None:
             quiz["i"] += 1
             quiz["checked"] = None
             st.rerun()
-    if st.button("Stop quiz", icon=":material/close:", key="quiz_stop"):
-        _finish_quiz()
-        st.rerun()
 
 
 def quiz_summary(quiz: dict[str, Any]) -> None:
@@ -1399,7 +1407,7 @@ def quiz_summary(quiz: dict[str, Any]) -> None:
         f'<div class="sna-stat"><b>{len(missed)}</b><span>topics to revise</span></div></div>'
     )
     if missed:
-        st.markdown("**Topics missed:** " + ", ".join(missed))
+        st.markdown("**Topics missed:** " + ", ".join(md(t) for t in missed))
         st.caption("Wrong answers come back in tomorrow's revision.")
     else:
         st.success("Every answer right. These come back in a few days to lock them in.")
@@ -1488,7 +1496,7 @@ def progress_page(me: dict[str, Any] | None) -> None:
         with st.container(border=True, key=f"topic_{t['doc_id'][:12]}_{t['topic']}"):
             cols = st.columns([4, 2], vertical_alignment="center")
             with cols[0]:
-                st.markdown(f"**{t['topic']}**")
+                st.markdown(f"**{md(t['topic'])}**")
                 st.badge(t["status"], color=STATUS_COLORS.get(t["status"], "gray"))
                 score = f"{t['correct']}/{t['total']} correct ({round(100 * t['accuracy'])}%)"
                 st.caption(f"{score} · {t['file']}")
@@ -1550,12 +1558,38 @@ def _api_failure(err: ApiError) -> None:
     _error_message(str(err))
 
 
+def recent_history(limit: int = 6) -> list[dict[str, str]]:
+    """The last few questions and answers before the current one (for "it", "this", ...).
+
+    Upload receipts, errors and menus are left out; long answers are trimmed (the server
+    trims again).
+    """
+    turns: list[dict[str, str]] = []
+    for m in st.session_state.get("messages", [])[:-1]:  # the last one is the new question
+        kind = m.get("kind")
+        if m["role"] == "user" and m.get("content"):
+            turns.append({"role": "user", "text": str(m["content"])[:1500]})
+        elif m["role"] == "assistant" and kind in (None, "notes") and m.get("content"):
+            turns.append({"role": "assistant", "text": str(m["content"])[:1500]})
+    return turns[-limit:]
+
+
 def ask(question: str) -> None:
-    """Answer a question from the notes; the user message is already shown."""
+    """Answer a question from the notes; the user message is already shown.
+
+    The documents this chat is about (just attached, or cited in the last answer) and the
+    last few messages go along, so follow-ups like "explain the second one" work.
+    """
     meta: dict[str, Any] = {"sources": [], "status": "answered"}
     with st.chat_message("assistant", avatar=BOT_AVATAR):
         try:
-            events = get_client().ask_stream(current_token() or "", question, end_user_ip())
+            events = get_client().ask_stream(
+                current_token() or "",
+                question,
+                end_user_ip(),
+                focus=list(st.session_state.get("focus", [])),
+                history=recent_history(),
+            )
             text = _stream_into_bubble(events, meta, "Searching your notes…")
         except ApiError as err:
             _api_failure(err)
@@ -1569,6 +1603,9 @@ def ask(question: str) -> None:
     st.session_state.messages.append(
         {"role": "assistant", "content": text, "sources": sources, "status": status}
     )
+    cited = list(dict.fromkeys(str(s["doc_id"]) for s in sources if s.get("doc_id")))
+    if cited:  # the conversation is now about what this answer used
+        st.session_state.focus = cited
 
 
 def make_notes(doc_ids: list[str]) -> None:
@@ -1603,7 +1640,10 @@ def attach(files: list[Any]) -> list[str]:
     token = current_token() or ""
     with (
         st.chat_message("assistant", avatar=BOT_AVATAR),
-        st.status(f"Adding {plural(len(files), 'PDF')} to your library…") as box,
+        st.status(
+            f"Adding {plural(len(files), 'PDF')} to your library… "
+            "(pages that are pictures take a few seconds to read)"
+        ) as box,
     ):
         for f in files:
             try:
@@ -1619,6 +1659,13 @@ def attach(files: list[Any]) -> list[str]:
                 if result["status"] == "skipped"
                 else f"{plural(int(result['num_pages']), 'page')}, ready"
             )
+            if int(result.get("pages_read") or 0):
+                note += f" · read {plural(int(result['pages_read']), 'picture page')} with AI"
+            if int(result.get("pages_unread") or 0):
+                note += (
+                    f" · {plural(int(result['pages_unread']), 'picture page')} couldn't be "
+                    "read right now"
+                )
             lines.append(f"✓ **{result['filename']}**: {note}")
             st.markdown(lines[-1])
         failed = len(files) - len(added)

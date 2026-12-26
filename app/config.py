@@ -82,6 +82,22 @@ class Settings(BaseSettings):
     notes_max_output_tokens: int = Field(
         default=3000, ge=256, le=8192, description="Length cap for generated study notes."
     )
+    read_image_pages: bool = Field(
+        default=True,
+        description="At upload, let the AI read pages that are pictures (screenshots, scans, "
+        "slides exported as images) instead of keeping only their few words of real text.",
+    )
+    vision_min_chars: int = Field(
+        default=200, ge=0, le=5000, description="A page with less real text than this is read."
+    )
+    vision_pages_per_request: int = Field(default=6, ge=1, le=20)
+    vision_max_pages: int = Field(
+        default=40, ge=0, le=300, description="Most pages read by the AI per PDF (quota guard)."
+    )
+    vision_max_output_tokens: int = Field(default=8192, ge=1024, le=16384)
+    chat_history_turns: int = Field(
+        default=6, ge=0, le=12, description="Recent messages sent with a question, for follow-ups."
+    )
     quiz_max_output_tokens: int = Field(
         default=4000, ge=512, le=8192, description="Length cap for one 10-question quiz (JSON)."
     )

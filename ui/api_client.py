@@ -230,14 +230,23 @@ class ApiClient:
         self._request("DELETE", f"/documents/{doc_id}", headers=self._headers(end_user_ip, token))
 
     def ask_stream(
-        self, token: str, question: str, end_user_ip: str | None = None
+        self,
+        token: str,
+        question: str,
+        end_user_ip: str | None = None,
+        focus: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """POST /ask (stream) and yield NDJSON events as dicts.
 
         Raises:
             ApiError: before any event if the request is rejected (401/403/422/429/...).
         """
-        body = {"question": question, "stream": True}
+        body: dict[str, Any] = {"question": question, "stream": True}
+        if focus:
+            body["focus"] = focus
+        if history:
+            body["history"] = history
         return self._stream("/ask", body, end_user_ip, token)
 
     def notes_stream(

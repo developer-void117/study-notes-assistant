@@ -55,7 +55,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **347** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **371** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -210,10 +210,16 @@ sets one on the profile page.
 - **Profile:** stats, display name, timezone, daily goal, password change (signs out your
   other sessions) and account deletion (password plus a confirmation tick).
 - **Attach** PDFs with the **+** in the message box, one or several at once (max 20 MB,
-  300 pages, not encrypted, must contain text). Re-uploading an unchanged file is skipped
-  instantly.
+  300 pages, not encrypted). Re-uploading an unchanged file is skipped instantly.
+- **Pages that are pictures are read too:** screenshots of a question paper, scanned
+  handouts or notes exported as page images. At upload, pages with almost no real text are
+  sent to the AI (6 pages per request, at most 40 per PDF) to transcribe, code, formulas
+  and tables included. The upload message says how many pages were read.
 - **Ask** a question. The answer streams in with `[1]`-style citations; expand *Sources* to
-  see each file, page and the passage used.
+  see each file, page and the passage used. The chat follows the conversation: right after
+  attaching a PDF, "help me with this" or "explain question 3" is answered from that whole
+  PDF, and follow-ups like "explain the second one" use the last few messages. Ask about
+  something only in another PDF and it switches to that one.
 - **Make notes:** type "make notes on it" after attaching, "summarise os notes", or use a
   document's ⋮ menu. You get structured study notes for the whole document (key concepts,
   formulas, a quick review), each point citing its page, with a *Download notes* button.
@@ -233,8 +239,9 @@ sets one on the profile page.
   exam date. Revision uses no AI requests.
 - **Delete** a document from its ⋮ menu: tick "Yes, delete this file", then *Delete*. The
   PDF, its chunks and its vectors are removed.
-- The **sidebar** shows today's AI answers left, uploads and search usage, and the reset
-  time in IST. The interface says "AI" and never names the model provider.
+- The daily AI limits are enforced quietly: if the day's allowance runs out, the app says
+  "Daily limit reached, resets at ..." (IST). The interface says "AI" and never names the
+  model provider.
 
 Command-line equivalents, handy for debugging:
 
@@ -549,8 +556,11 @@ and Docker. Locally, pre-commit runs gitleaks, ruff and a hook that refuses to c
 
 ## Limitations
 
-- **Text PDFs only:** no OCR for scanned pages; images, formulas and tables come through
-  as pypdf extracts them (sometimes jumbled).
+- **Picture pages use quota:** reading them costs one AI request per 6 pages (at most 40
+  pages per PDF). Very faint or handwritten scans may come out incomplete, and a PDF added
+  before this feature keeps its old text until you delete and attach it again.
+- **Text layout:** text comes through as pypdf or the AI extracts it; code lines inside a
+  paragraph can run together.
 - **One shared AI quota:** every user and guest draws on the same daily Gemini limits. Guests
   are capped (2 prompts each, and 2 per IP per day), but a determined visitor with many IPs
   could still use up the day's quota.

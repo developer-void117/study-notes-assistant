@@ -38,6 +38,7 @@ from app.ingestion.registry import (
     DuplicateDocumentError,
     utc_now_iso,
 )
+from app.ingestion.vision import PageVision
 from app.logging_config import get_logger
 
 log = get_logger(__name__)
@@ -62,6 +63,8 @@ class IngestResult:
     num_chunks: int
     seconds: float = 0.0
     indexing: bool = False  # True while vectors are still being built in the background
+    pages_read: int = 0  # picture pages the AI transcribed at upload
+    pages_unread: int = 0  # picture pages left as they were (quota, error or page cap)
 
 
 class IngestionPipeline:
@@ -74,12 +77,14 @@ class IngestionPipeline:
         indexers: Sequence[ChunkIndexer] = (),
         token_counter: TokenCounter | None = None,
         background: BackgroundIndexer | None = None,
+        vision: PageVision | None = None,
     ) -> None:
         self.settings = settings
         settings.ensure_dirs()
         self.registry = registry or DocumentRegistry(settings.sqlite_path)
         self.indexers = list(indexers)
         self.background = background
+        self.vision = vision
         self._token_counter = token_counter
 
     @property
@@ -105,9 +110,16 @@ class IngestionPipeline:
             return self._skipped(existing)
 
         pages = extract_pages(reader, safe_name)
+        pages_read = pages_unread = 0
+        if self.vision is not None:  # picture pages: let the AI read them (app.ingestion.vision)
+            seen = self.vision.enrich(reader, pages, safe_name)
+            pages, pages_read = seen.pages, len(seen.read)
+            pages_unread = seen.candidates - pages_read
         if not pages:
             raise NoExtractableTextError(
-                "No text could be extracted. Scanned PDFs need OCR, which is not supported."
+                "No readable text was found in this PDF."
+                if self.vision is not None
+                else "No text could be extracted. Scanned PDFs need OCR, which is not supported."
             )
         pdf = LoadedPDF(sha256=doc_id, filename=safe_name, num_pages=len(reader.pages), pages=pages)
         chunks = chunk_document(
@@ -155,6 +167,7 @@ class IngestionPipeline:
             doc_id=doc_id[:12],
             pages=pdf.num_pages,
             text_pages=len(pages),
+            pages_read_by_ai=pages_read,
             seconds=seconds,
             **summarize(chunks),
         )
@@ -168,6 +181,8 @@ class IngestionPipeline:
             len(chunks),
             seconds,
             indexing=self.background is not None,
+            pages_read=pages_read,
+            pages_unread=pages_unread,
         )
 
     def ingest_path(self, path: Path) -> IngestResult:

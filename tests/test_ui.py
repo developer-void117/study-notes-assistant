@@ -101,6 +101,20 @@ def test_unreachable_api() -> None:
 
 
 # --------------------------------------------------------------------------- Streamlit page
+_SECRETS_FILES: list[object] = []  # the real setting, restored after each test
+
+
+@pytest.fixture(autouse=True)
+def _isolate_secrets():  # type: ignore[no-untyped-def]
+    yield
+    import streamlit as st
+    from streamlit import config as st_config
+
+    if _SECRETS_FILES:
+        st_config.set_option("secrets.files", _SECRETS_FILES.pop())
+        st.secrets._reset()
+
+
 def _app(monkeypatch: pytest.MonkeyPatch, **env: str):  # type: ignore[no-untyped-def]
     from streamlit.testing.v1 import AppTest
 
@@ -112,7 +126,15 @@ def _app(monkeypatch: pytest.MonkeyPatch, **env: str):  # type: ignore[no-untype
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
     import streamlit as st
+    from streamlit import config as st_config
 
+    # Never read the developer's own .streamlit/secrets.toml (real Google credentials would
+    # change what the sign-in page shows, BUG-037): tests set at.secrets themselves.
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    if not _SECRETS_FILES:
+        _SECRETS_FILES.append(st_config.get_option("secrets.files"))
+    st_config.set_option("secrets.files", [str(ROOT / "tests" / "no-secrets.toml")])
+    st.secrets._reset()
     st.cache_resource.clear()  # the backend is cached per process; tests switch modes
     st.cache_data.clear()  # cached library and usage would leak between tests
     return AppTest.from_file(str(ROOT / "ui" / "streamlit_app.py"), default_timeout=30)
@@ -370,6 +392,43 @@ def test_quiz_one_question_at_a_time_then_summary(
     assert not at.exception
     assert any("Topics missed:** Genetics" in m.value for m in at.markdown)
     assert any(b.label == "Practise Genetics" for b in at.button)
+
+
+def test_quiz_exit_before_answering_and_code_shown_literally(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exit works on an unanswered question; code options keep backslashes and dollars."""
+    from ui.streamlit_app import md
+
+    assert md(r"grep '\..*$' -o | sort") == r"grep '\\..\*\$' -o \| sort"
+    question = {
+        "question_id": "a" * 32,
+        "doc_id": "e" * 64,
+        "file": "linux.pdf",
+        "topic": "Count file extensions",
+        "question": "Which pipeline is the reference solution?",
+        "options": [r"grep '\..*$' -o", "b", "c", "d"],
+        "page": 3,
+    }
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    next(b for b in at.button if b.label == "Continue as guest").click().run()
+    at.session_state["quiz"] = {
+        "title": "Quiz: linux.pdf",
+        "mode": "quiz",
+        "questions": [question],
+        "i": 0,
+        "results": [],
+        "checked": None,
+        "doc_id": "e" * 64,
+        "requested": 1,
+    }
+    at.session_state["view"] = "quiz"
+    at.run()
+    assert not at.exception
+    assert r"grep '\\..\*\$' -o" in at.radio[0].options[0]
+    next(b for b in at.button if b.label == "Exit").click().run()  # nothing answered yet
+    assert not at.exception
+    assert at.session_state["view"] == "chat" and "quiz" not in at.session_state
 
 
 def test_progress_page_empty_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

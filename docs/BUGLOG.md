@@ -27,6 +27,56 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-042: UI tests failed once real Google credentials were in the local secrets file (fix for BUG-037 incomplete)
+- Date: 2026-12-26
+- Stage: tests
+- Symptom: After the user filled in `.streamlit/secrets.toml`, `test_google_button_only_when_configured` failed: the "not configured" case showed the button.
+- Error: `assert not any(b.label == "Continue with Google" for b in at.button)`
+- Root cause: BUG-037 cleared `GOOGLE_CLIENT_ID`, but Streamlit's AppTest still loaded the developer's own secrets file through the `secrets.files` option. Follows [BUG-037](#bug-037-no-google-button-and-a-half-filled-secrets-file-would-have-shown-a-broken-one).
+- Fix: the UI test helper points `secrets.files` at a non-existent file and resets `st.secrets`; an autouse fixture restores the setting (tests/test_ui.py).
+- Regression test: the whole of tests/test_ui.py now runs the same with or without a local secrets file.
+- Lesson: isolate tests from every file in the checkout that holds configuration, not just environment variables.
+
+## BUG-041: Quiz options lost backslashes and turned `$` into maths
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: A Linux quiz showed option B as `grep '..*$' -o | ...` while the PDF says `grep '\..*$' -o`; the pipes were oddly styled.
+- Error: none (wrong output)
+- Root cause: AI-written questions, options, explanations and topics were passed to Markdown widgets as-is, so `\.` became `.` and `$...$` became LaTeX. For code questions that changes the answer.
+- Fix: `md()` escapes Markdown specials in all AI text on the quiz, summary and progress screens (ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_quiz_exit_before_answering_and_code_shown_literally
+- Lesson: AI output shown in Markdown is untrusted formatting; escape it unless formatting is wanted.
+
+## BUG-040: No way out of a quiz before answering
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: On an unanswered question the quiz screen had no button to leave (the sidebar was collapsed on a narrow window).
+- Error: none
+- Root cause: `quiz_page` returned early after drawing "Check answer", before the "Stop quiz" button at the bottom.
+- Fix: an "Exit" button in the quiz header on every question and the results screen (answers so far stay saved).
+- Regression test: tests/test_ui.py::test_quiz_exit_before_answering_and_code_shown_literally
+- Lesson: put navigation before any early return; test the first state of a screen, not only the happy path.
+
+## BUG-039: Follow-ups and "help me with this" answered "Not found in your notes"
+- Date: 2026-12-26
+- Stage: retrieval / RAG / UI
+- Symptom: Right after attaching a PDF, "help me with this" and "I want to learn the coding questions from it" both got "Not found in your notes."
+- Error: none (wrong output)
+- Root cause: each question was answered alone. Vague words ("this", "it") have no topic, so the similarity gate rejected them, and the chat never said which PDF "it" was.
+- Fix: the UI sends the conversation's focus (PDFs just attached, or cited by the last answer) and the last few messages. Focused PDFs are read whole with no gate; a question that clearly matches another PDF drops the focus; short follow-ups search with the previous question; history is a delimited, neutralised `<history>` block that may not be cited; prompt v3 answers broad requests with a walkthrough (app/rag/service.py, app/rag/prompt.py, API/backends, ui/streamlit_app.py).
+- Regression test: tests/test_chat_context.py
+- Lesson: a chat UI implies memory; test conversations, not single questions.
+
+## BUG-038: PDFs made of page images gave answers and notes with "barely any details"
+- Date: 2026-12-26
+- Stage: ingestion
+- Symptom: "mlp week 4.pdf" (6 pages) produced notes saying it had no content beyond "compiled by ..."; "OPPE 1 23T3.pdf" listed "Question 1 [1] ... Question 5 [2]" with no text.
+- Error: none (wrong output). The registry showed 34 characters per page and 159 characters for a 4-page paper.
+- Root cause: their content is pictures (screenshots / pages exported as images). pypdf only reads the text layer, which held a footer, and the upload check passed because that footer counted as text.
+- Fix: `app/ingestion/vision.py`: pages with under 200 characters that draw images (or have no text) are sent to the AI as a small PDF, 6 per request, to transcribe faithfully (code, formulas and tables kept). Goes through the limiter, daily counter and a cache; at most 40 pages per PDF; never fails an upload. The upload message says how many pages were read.
+- Regression test: tests/test_vision.py
+- Lesson: "has some text" is not "has its content as text"; check characters per page.
+
 ## BUG-037: No Google button, and a half-filled secrets file would have shown a broken one
 - Date: 2026-12-26
 - Stage: UI / tests
