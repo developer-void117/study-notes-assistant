@@ -331,10 +331,30 @@ pgvector. Both sign up with your GitHub account.
      GEMINI_MODEL = "gemini-3.5-flash-lite"
      DATABASE_URL = "postgresql://neondb_owner:...@ep-....neon.tech/neondb?sslmode=require"
      APP_MODE = "embedded"
-     UI_PASSWORD = "a-strong-password-you-share-with-your-users"
      TRUST_PROXY_HEADERS = "true"
      KEEP_UPLOADS = "false"
      ```
+
+     Accounts, the 2-prompt guest limit, per-visitor rate limits and the daily AI cap
+     already protect the quota, so a site-wide password is optional. Add
+     `UI_PASSWORD = "..."` only to keep the whole app private (it also hides guest mode).
+   - **Google sign-in (optional).** In Google Cloud → Google Auth Platform → Clients →
+     your client, add the redirect URI `https://<your-app>.streamlit.app/oauth2callback`,
+     publish the app on the **Audience** page (or add each tester as a test user), then
+     append to the Secrets box:
+
+     ```toml
+     [auth]
+     redirect_uri = "https://<your-app>.streamlit.app/oauth2callback"
+     cookie_secret = "a-new-long-random-string"
+
+     [auth.google]
+     client_id = "....apps.googleusercontent.com"
+     client_secret = "GOCSPX-..."
+     server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+     ```
+
+     Without these the Google button simply stays hidden.
 3. **Deploy.** The first build takes a few minutes. After that every push to `main`
    redeploys automatically, and CI runs the same tests (including against a real
    pgvector Postgres) on each push.
