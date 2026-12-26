@@ -1333,14 +1333,25 @@ def calendar_panel(token: str) -> None:
             width="stretch",
         )
     short = datetime.strptime(month + "-01", "%Y-%m-%d").strftime("%b")
+    day_minutes, week_minutes = int(cal["today_minutes"]), int(cal["week_minutes"])
+    day_label, week_label = "today", "this week"
+    info = None
+    if picked:
+        try:
+            info = cached_day(token, f"{month}-{int(picked):02d}")
+        except ApiError:
+            info = None
+    if info and not info.get("today"):
+        day_minutes, week_minutes = int(info["minutes"]), int(info.get("week_minutes", 0))
+        day_label = f"on {int(picked)} {short}"
+        week_label = "that week"
     st.html(
         '<div class="sna-cal-key">Less <i style="background:#ECE9D2"></i>'
         '<i style="background:#D3D3A6"></i><i style="background:#A3A766"></i>'
         '<i style="background:#6B6F32"></i> More · • studied</div>'
         '<div class="sna-cal-sum">'
-        f"<div><b>{esc(format_minutes(int(cal['today_minutes'])))}</b><small>today</small></div>"
-        f"<div><b>{esc(format_minutes(int(cal['week_minutes'])))}</b><small>this week</small>"
-        "</div>"
+        f"<div><b>{esc(format_minutes(day_minutes))}</b><small>{esc(day_label)}</small></div>"
+        f"<div><b>{esc(format_minutes(week_minutes))}</b><small>{esc(week_label)}</small></div>"
         f"<div><b>{esc(format_minutes(int(cal['month_minutes'])))}</b><small>in {esc(short)}"
         "</small></div></div>"
     )

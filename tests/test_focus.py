@@ -144,8 +144,10 @@ def test_day_detail_lists_sessions_and_actions(tmp_path: Path) -> None:
     assert [(s["minutes"], s["completed"]) for s in info["sessions"]] == [(25, True), (12, False)]
     assert len(info["sessions"][0]["start"]) == 5  # HH:MM in the user's timezone
     assert (info["questions"], info["notes"], info["uploads"]) == (1, 1, 0)
+    assert info["week_minutes"] == 37
     empty = focus.day_detail(user, "2020-01-01")
     assert empty["sessions"] == [] and empty["minutes"] == 0 and empty["questions"] == 0
+    assert empty["week_minutes"] == 0  # a week with no focus
     with pytest.raises(FocusError):
         focus.day_detail(user, "26-12-2026")
 

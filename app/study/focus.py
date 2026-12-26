@@ -209,6 +209,12 @@ class FocusService:
                 "SELECT questions, notes, uploads FROM activity WHERE user_id = ? AND day = ?",
                 (user.user_id, when.isoformat()),
             ).fetchone()
+            monday = when - timedelta(days=when.weekday())
+            week = conn.execute(
+                "SELECT COALESCE(SUM(minutes), 0) AS m FROM focus_sessions "
+                "WHERE user_id = ? AND minutes IS NOT NULL AND day >= ? AND day <= ?",
+                (user.user_id, monday.isoformat(), (monday + timedelta(days=6)).isoformat()),
+            ).fetchone()
         sessions = [
             {
                 "start": datetime.fromtimestamp(float(r["started_at"]), zone).strftime("%H:%M"),
@@ -224,6 +230,7 @@ class FocusService:
             "today": when == today,
             "future": when > today,
             "minutes": sum(s["minutes"] for s in sessions),
+            "week_minutes": int(week["m"]),
             "sessions": sessions,
             "questions": int(act["questions"]) if act else 0,
             "notes": int(act["notes"]) if act else 0,

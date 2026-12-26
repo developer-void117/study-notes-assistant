@@ -499,3 +499,5 @@ def test_clicking_a_calendar_day_shows_its_details(
     day_one = dt.strptime(f"{month}-01", "%Y-%m-%d").strftime("%A %d %B")
     assert day_one in html and "(today)" not in html.split(day_one)[1][:20]
     assert "Nothing recorded on this day." in html or "still ahead" in html
+    short = dt.strptime(month, "%Y-%m").strftime("%b")
+    assert f"on 1 {short}" in html and "that week" in html  # totals follow the picked day
