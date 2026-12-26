@@ -553,11 +553,8 @@ def auth_screen(guest_token: str | None = None) -> None:
                     start_session(payload, f"You're a guest: {plural(limit, 'free prompt')}.")
             st.html(
                 '<div class="sna-perks">'
-                f"<span>Guests get {plural(settings.guest_prompt_limit, 'free prompt')} and "
-                f"{plural(settings.guest_upload_limit, 'PDF')}; guest data is deleted after "
-                f"{settings.guest_ttl_hours} hours.</span>"
-                "<span>Accounts keep a private library, a study streak and a profile. "
-                "Passwords are stored only as Argon2id hashes.</span></div>"
+                f"<span>Guests get {plural(settings.guest_prompt_limit, 'free prompt')}.</span>"
+                "</div>"
             )
 
 
