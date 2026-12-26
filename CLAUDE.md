@@ -29,7 +29,7 @@ citations (file + page). Python 3.11.
 | LLM        | `app/llm/`          | `base.py` interface; Gemini generation + `embeddings.py`. Limiters, daily counters, caches. |
 | RAG        | `app/rag/`          | prompt building + retrieve → gate → generate. |
 | Accounts   | `app/accounts/`     | Users, guests (2 prompts), Argon2id passwords, hashed session tokens, per-user libraries (`user_documents`), study streak. Same database as everything else. |
-| Study      | `app/study/`        | Quiz prompt + JSON validation (`quiz.py`), pure accuracy and review-date rules (`progress.py`), tables and service (`service.py`). Answers are checked server-side. |
+| Study      | `app/study/`        | Quiz prompt + JSON validation (`quiz.py`), pure accuracy and review-date rules (`progress.py`), tables and service (`service.py`), Pomodoro sessions + calendar (`focus.py`). Answers are checked server-side. |
 | API        | `app/api/`          | FastAPI, X-API-Key auth + `Authorization: Bearer` sessions, slowapi rate limits. |
 | UI         | `ui/streamlit_app.py` | Chat with + attachments, "make notes" intents (`ui/intents.py`), library with notes/delete. Talks to the API, or runs the pipeline in-process (`APP_MODE=embedded`, `ui/local_backend.py`, for Streamlit Community Cloud). User-facing text says "AI", never the provider name. |
 

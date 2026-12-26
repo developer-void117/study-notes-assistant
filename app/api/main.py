@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -33,6 +33,7 @@ from app.api.schemas import (
     AskResponse,
     DeleteAccountRequest,
     DocumentOut,
+    FocusStart,
     GoogleLoginRequest,
     HealthResponse,
     IngestResponse,
@@ -363,6 +364,32 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         return await run_in_threadpool(
             container.study.update_profile, user, body.exam, body.level, body.exam_date
         )
+
+    @app.get("/focus", dependencies=auth, tags=["study"])
+    async def focus_state(user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """The running focus session (if any) and today's focus minutes."""
+        return await run_in_threadpool(container.focus.state, user)
+
+    @app.post("/focus/start", dependencies=auth, tags=["study"])
+    async def focus_start(
+        body: FocusStart,
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Start a focus session; the server keeps the time."""
+        return await run_in_threadpool(container.focus.start, user, body.minutes)
+
+    @app.post("/focus/stop", dependencies=auth, tags=["study"])
+    async def focus_stop(user: Principal = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        """Stop the running session and credit the whole minutes spent."""
+        return await run_in_threadpool(container.focus.stop, user)
+
+    @app.get("/calendar", dependencies=auth, tags=["study"])
+    async def study_calendar(
+        month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+        user: Principal = Depends(current_user),  # noqa: B008
+    ) -> dict[str, Any]:
+        """One month: focus minutes and study actions per day, plus totals."""
+        return await run_in_threadpool(container.focus.calendar, user, month)
 
     @app.delete("/documents/{doc_id}", dependencies=auth, tags=["notes"])
     @limiter.limit(lambda: settings.ingest_rate_limit)

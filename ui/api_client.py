@@ -164,6 +164,30 @@ class ApiClient:
         """GET /revision."""
         return self._request("GET", "/revision", headers=self._headers(None, token)).json()
 
+    def focus_state(self, token: str) -> dict[str, Any]:
+        """GET /focus."""
+        return self._request("GET", "/focus", headers=self._headers(None, token)).json()
+
+    def focus_start(self, token: str, minutes: int) -> dict[str, Any]:
+        """POST /focus/start."""
+        return self._request(
+            "POST",
+            "/focus/start",
+            json={"minutes": int(minutes)},
+            headers=self._headers(None, token),
+        ).json()
+
+    def focus_stop(self, token: str) -> dict[str, Any]:
+        """POST /focus/stop -> {"minutes", "completed", "planned_minutes"}."""
+        return self._request("POST", "/focus/stop", headers=self._headers(None, token)).json()
+
+    def calendar(self, token: str, month: str | None = None) -> dict[str, Any]:
+        """GET /calendar?month=YYYY-MM."""
+        params = {"month": month} if month else None
+        return self._request(
+            "GET", "/calendar", params=params, headers=self._headers(None, token)
+        ).json()
+
     def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
         """PATCH /me/study."""
         body = {k: v for k, v in fields.items() if k in ("exam", "level", "exam_date")}

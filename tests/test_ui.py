@@ -434,3 +434,47 @@ def test_progress_page_empty_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     at.run()
     assert not at.exception
     assert any("No quiz answers yet" in str(h.proto) for h in at.get("html"))
+
+
+def _signed_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):  # type: ignore[no-untyped-def]
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    at.text_input(key="su_user").input("asha")
+    at.text_input(key="su_pass").input("a long enough passphrase")
+    at.text_input(key="su_confirm").input("a long enough passphrase")
+    next(b for b in at.button if b.label == "Create account").click().run()
+    assert not at.exception and at.session_state["token"]
+    return at
+
+
+def test_new_chat_works_from_other_pages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """BUG-046: New chat was disabled on Progress/Profile when the chat was empty."""
+    at = _signed_up(monkeypatch, tmp_path)
+    new_chat = next(b for b in at.button if b.label == "New chat")
+    assert new_chat.disabled  # empty chat on the chat page: nothing to do
+    at.session_state["view"] = "progress"
+    at.run()
+    new_chat = next(b for b in at.button if b.label == "New chat")
+    assert not new_chat.disabled
+    new_chat.click().run()
+    assert not at.exception and at.session_state["view"] == "chat"
+
+
+def test_focus_timer_and_calendar_in_the_sidebar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    at = _signed_up(monkeypatch, tmp_path)
+    html = " ".join(str(h.proto) for h in at.get("html"))
+    assert "Focus timer" in html and "sna-cal" in html and "this week" in html
+    next(b for b in at.button if b.label == "Start focus").click().run()
+    assert not at.exception
+    assert any(b.label == "Stop" for b in at.button)
+    next(b for b in at.button if b.label == "Stop").click().run()
+    assert not at.exception
+    assert any(b.label == "Start focus" for b in at.button)
+
+
+def test_guests_see_no_focus_timer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    at = _app(monkeypatch, APP_MODE="embedded", DATA_DIR=str(tmp_path / "data")).run()
+    next(b for b in at.button if b.label == "Continue as guest").click().run()
+    assert not at.exception
+    assert not any(b.label == "Start focus" for b in at.button)

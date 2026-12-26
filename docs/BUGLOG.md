@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-046: New chat button disabled on the Progress and Profile pages
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: on Progress (or Profile) with an empty chat, "New chat" was greyed out, so there was no way back to a fresh chat from that button.
+- Error: none (button `disabled=True`)
+- Root cause: the button was disabled whenever `messages` was empty, without looking at which page was open. It only considered "is there a chat to clear?", not "is there somewhere to go?".
+- Fix: disabled only when already on the chat page with no messages; clicking it always opens the chat page (ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_new_chat_works_from_other_pages
+- Lesson: a control's disabled state must consider every thing it does (here: clear the chat AND switch view), not just one.
+
 ## BUG-045: On phones each library file's ⋮ menu dropped onto its own row, and the sidebar could be swiped sideways
 - Date: 2026-12-26
 - Stage: UI

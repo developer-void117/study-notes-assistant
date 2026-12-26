@@ -112,6 +112,14 @@ class StudyUpdate(BaseModel):
     exam_date: str | None = Field(default=None, pattern=r"^(\d{4}-\d{2}-\d{2})?$")
 
 
+class FocusStart(BaseModel):
+    """POST /focus/start body: how long the focus session should be."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    minutes: int = Field(default=25, ge=1, le=120)
+
+
 class SourceOut(BaseModel):
     """A citation."""
 

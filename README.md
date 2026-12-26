@@ -19,6 +19,10 @@ citations (file + page) for every claim.
   hashes, hashed session tokens, lockout after repeated failures), or try it as a guest with
   2 free prompts. Every user has a private library, a daily study streak with a weekly
   strip and goal ring, and a profile page.
+- **Focus timer and calendar:** a Pomodoro timer in the sidebar (15, 25 or 50 minutes, then
+  a 5-minute break). The server keeps the start time, so a refresh never loses it and the
+  minutes are trustworthy. A month calendar shades each day by minutes focused, marks the
+  days you studied, and totals today, this week and this month.
 - **Quizzes, weak topics and daily revision:** *Quiz me* writes up to 10 exam-style
   multiple-choice questions from one PDF (validated JSON, answers checked on the server).
   Every answer is saved; the Progress screen ranks topics Weak / Improving / Strong with a
@@ -55,7 +59,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **378** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **390** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -118,7 +122,7 @@ flowchart LR
 | LLM | [app/llm/](app/llm/) | `LLMClient` interface, Gemini client and embedder, limiters, daily counters, answer and embedding caches. |
 | RAG | [app/rag/](app/rag/) | Prompt building and the retrieve → gate → generate pipeline (streamed). |
 | Accounts | [app/accounts/](app/accounts/) | Users, guests, sessions, per-user libraries, study streaks and auth throttling, in the same database. |
-| Study | [app/study/](app/study/) | Quiz generation and validation, saved answers, topic accuracy and spaced-repetition revision, in the same database. |
+| Study | [app/study/](app/study/) | Quiz generation and validation, saved answers, topic accuracy and spaced-repetition revision, and the focus timer and calendar (`focus.py`), in the same database. |
 | API | [app/api/](app/api/) | `/auth/*`, `/me`, `/health`, `/ingest`, `/ask`, `/notes`, `/usage`, `/documents`, `DELETE /documents/{id}`. |
 | Storage | [app/db.py](app/db.py), [app/retrieval/pg_vector_store.py](app/retrieval/pg_vector_store.py) | One SQL layer for SQLite (local) and Postgres + pgvector (cloud, `DATABASE_URL`). |
 | UI | [ui/streamlit_app.py](ui/streamlit_app.py) | Chat with a + button for PDFs, "make notes" requests ([ui/intents.py](ui/intents.py)), streamed answers and sources, library with notes/delete, usage sidebar. Calls the API, or runs the pipeline in-process (`APP_MODE=embedded`, [ui/local_backend.py](ui/local_backend.py)). |
@@ -207,6 +211,11 @@ sets one on the profile page.
 - **Study streak:** each day you ask a question, make notes or upload a PDF counts, in your
   own timezone. The streak card shows the current and longest streak, this week, and
   today's progress towards your daily goal (5 by default, set on the profile page).
+- **Focus timer:** pick 15, 25 or 50 minutes and press *Start focus*. The countdown runs
+  in the browser; when it ends the minutes are saved and a 5-minute break starts. *Stop*
+  early and the whole minutes so far still count. Focus time also keeps your streak going.
+- **Calendar:** in the sidebar, under the timer. Darker days mean more focus time, a dot
+  means you studied that day, and you can step back through earlier months.
 - **Profile:** stats, display name, timezone, daily goal, password change (signs out your
   other sessions) and account deletion (password plus a confirmation tick).
 - **Attach** PDFs with the **+** in the message box, one or several at once (max 20 MB,
@@ -267,6 +276,8 @@ Everything except `/health`, `/usage` and the `/auth/register|login|guest` route
 | `POST /auth/guest` | Starts a guest session (2 prompts, 1 PDF) | same as above, 20 guests per IP per day |
 | `POST /auth/logout` | Ends the session (a guest's data is deleted) | default |
 | `GET /me`, `PATCH /me` | Profile, streak and stats; update name, timezone, daily goal | default |
+| `GET /focus`, `POST /focus/start`, `POST /focus/stop` | Pomodoro state; start (15/25/50 min) or stop a focus session | default |
+| `GET /calendar?month=YYYY-MM` | Day-by-day focus minutes and study actions, with today / week / month totals | default |
 | `POST /me/password`, `/me/delete` | Change password (other sessions signed out); delete the account | auth limit |
 | `POST /ingest` | Multipart `file` upload | 5/minute, 20/day |
 | `POST /ask` | `{"question": "..."}`; NDJSON stream with `Accept: application/x-ndjson`, else JSON | 10/minute, 200/day |

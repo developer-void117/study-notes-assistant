@@ -34,6 +34,7 @@ from app.retrieval.bm25 import BM25Index
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.retriever import Retriever
 from app.retrieval.vector_store import BaseVectorStore, VectorStore
+from app.study.focus import FocusService
 from app.study.service import StudyError, StudyService
 
 log = get_logger(__name__)
@@ -252,6 +253,12 @@ class Container:
             accounts.today,
         )
 
+    @cached_property
+    def focus(self) -> FocusService:
+        """Pomodoro focus sessions and the study calendar (same database)."""
+        accounts = self.accounts  # creates the users/activity tables first
+        return FocusService(self.registry.db, accounts.today, accounts.mark_active, accounts.now)
+
     def _filename(self, principal: Principal, doc_id: str) -> str:
         for doc in self.accounts.documents(principal):
             if str(doc["doc_id"]) == doc_id:
@@ -272,8 +279,11 @@ class Container:
         if not self.accounts.unlink(principal, doc_id):
             return False
         self.study.forget_document(principal, doc_id)
-        if self.accounts.owner_count(doc_id) == 0:
+        removed = self.accounts.owner_count(doc_id) == 0
+        if removed:
             self.delete_document(doc_id)
+        # Audit trail: who removed what, when (ids only, no names or file contents).
+        log.info("document_unlinked", user=principal.user_id[:8], doc=doc_id[:12], gone=removed)
         return True
 
     def user_delete_account(self, principal: Principal, password: str | None) -> None:

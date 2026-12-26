@@ -271,6 +271,31 @@ class LocalBackend:
         """Today's due questions (up to 10)."""
         return self.container.study.revision(self._principal(token))
 
+    def focus_state(self, token: str) -> dict[str, Any]:
+        """The running focus session and today's focus minutes."""
+        return self.container.focus.state(self._principal(token))
+
+    def focus_start(self, token: str, minutes: int) -> dict[str, Any]:
+        """Start a focus session (the server keeps the time)."""
+        try:
+            return self.container.focus.start(self._principal(token), int(minutes))
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def focus_stop(self, token: str) -> dict[str, Any]:
+        """Stop the running session; returns the minutes credited."""
+        try:
+            return self.container.focus.stop(self._principal(token))
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
+    def calendar(self, token: str, month: str | None = None) -> dict[str, Any]:
+        """One month of focus minutes and study actions."""
+        try:
+            return self.container.focus.calendar(self._principal(token), month)
+        except AccountError as exc:
+            raise self._account_error(exc) from exc
+
     def update_study(self, token: str, **fields: Any) -> dict[str, Any]:
         """Change exam, level or exam date."""
         principal = self._principal(token)

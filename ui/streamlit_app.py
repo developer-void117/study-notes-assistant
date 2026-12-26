@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -40,6 +41,7 @@ from app.accounts.passwords import MIN_PASSWORD  # noqa: E402
 from app.accounts.service import timezones  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.logging_config import get_logger  # noqa: E402
+from app.study.focus import SHORT_BREAK, format_minutes  # noqa: E402
 from ui.api_client import ApiClient, ApiError  # noqa: E402
 from ui.intents import resolve_notes  # noqa: E402
 from ui.notes_pdf import notes_to_pdf  # noqa: E402
@@ -339,6 +341,40 @@ img, video, iframe { max-width: 100%; height: auto; }
 .st-key-google_login button:hover { background: #F8F9FA !important;
   border-color: #C6C8CC !important; box-shadow: 0 1px 3px rgba(60, 64, 67, .25); }
 
+/* Focus timer and calendar (sidebar) */
+.sna-focus-head { display: flex; justify-content: space-between; align-items: baseline; }
+.sna-focus-head small { font-size: .74rem; opacity: .7; }
+.st-key-calnav [data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important;
+  align-items: center; gap: .25rem; }
+.st-key-calnav [data-testid="stColumn"] { min-width: 0 !important; width: auto !important;
+  flex: 0 0 auto !important; }
+.st-key-calnav [data-testid="stColumn"]:nth-child(2) { flex: 1 1 0 !important; }
+.st-key-calnav button { min-height: 32px; padding: 0 .55rem; }
+.sna-cal-month { text-align: center; font-weight: 600; font-size: .86rem; }
+.sna-cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; margin-top: .2rem; }
+.sna-cal b { font-size: .62rem; text-align: center; opacity: .55; font-weight: 600; }
+.sna-cal span { aspect-ratio: 1; display: grid; place-items: center; border-radius: 7px;
+  font-size: .72rem; background: rgba(255,255,255,.55); border: 1px solid #E6DCC9;
+  position: relative; }
+.sna-cal span.blank { background: none; border: 0; }
+.sna-cal span.l1 { background: #ECE9D2; border-color: #DCD8B5; }
+.sna-cal span.l2 { background: #D3D3A6; border-color: #C2C28E; }
+.sna-cal span.l3 { background: #A3A766; border-color: #8F9356; color: #FBF8EC; }
+.sna-cal span.l4 { background: var(--sna-olive); border-color: var(--sna-olive); color: #FBF8EC; }
+.sna-cal span.act::after { content: ""; position: absolute; bottom: 3px; width: 4px; height: 4px;
+  border-radius: 50%; background: var(--sna-brown); }
+.sna-cal span.today { box-shadow: 0 0 0 2px var(--sna-brown); }
+.sna-cal span.future { opacity: .45; }
+.sna-cal-sum { display: grid; grid-template-columns: repeat(3, 1fr); gap: .3rem;
+  margin: .5rem 0 .2rem; text-align: center; }
+.sna-cal-sum div { background: rgba(255,255,255,.55); border: 1px solid #E6DCC9;
+  border-radius: 10px; padding: .3rem .2rem; }
+.sna-cal-sum b { display: block; font-size: .84rem; color: var(--sna-brown); }
+.sna-cal-sum small { font-size: .64rem; opacity: .7; }
+.sna-cal-key { font-size: .66rem; opacity: .65; margin-top: .25rem; display: flex; gap: .35rem;
+  align-items: center; flex-wrap: wrap; }
+.sna-cal-key i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+
 /* Pop-up messages sit above the message box instead of over the page title. */
 [data-testid="stToastContainer"] { top: auto !important; bottom: 7rem !important; }
 
@@ -391,6 +427,18 @@ def cached_documents(token: str) -> list[dict[str, Any]]:
 def cached_me(token: str, ip: str | None) -> dict[str, Any]:
     """Profile, streak and guest prompts; cleared after every question or notes."""
     return get_client().me(token, ip)
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def cached_focus(token: str) -> dict[str, Any]:
+    """The running focus session and today's minutes; cleared on start and stop."""
+    return get_client().focus_state(token)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_calendar(token: str, month: str | None) -> dict[str, Any]:
+    """One month of focus minutes and study actions; cleared on start and stop."""
+    return get_client().calendar(token, month)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -976,6 +1024,227 @@ def indexing_panel(token: str) -> None:
                 _job_line(job)
 
 
+# --------------------------------------------------------------------------- focus timer
+_COUNTDOWN = """<style>
+body { margin: 0; font-family: Inter, "Segoe UI", system-ui, sans-serif; color: #363636; }
+.w { display: flex; align-items: baseline; gap: .55rem; }
+.t { font: 700 1.85rem/1 Fraunces, Georgia, serif; color: #6B5646;
+  font-variant-numeric: tabular-nums; }
+.l { font-size: .74rem; opacity: .7; }
+.bar { height: 5px; background: #E4DAC6; border-radius: 5px; margin-top: .5rem; overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: __COLOR__;
+  transition: width 1s linear; }
+</style>
+<div class="w"><span class="t" id="t">--:--</span><span class="l">__LABEL__</span></div>
+<div class="bar"><i id="b"></i></div>
+<script>
+const total = __TOTAL__ * 1000, end = Date.now() + __LEFT__ * 1000;
+function beep() {
+  try {
+    const c = new (window.AudioContext || window.webkitAudioContext)();
+    const o = c.createOscillator(), g = c.createGain();
+    o.frequency.value = 880; g.gain.value = 0.07; o.connect(g); g.connect(c.destination);
+    o.start(); setTimeout(() => { o.stop(); c.close(); }, 450);
+  } catch (e) {}
+}
+function tick() {
+  const left = Math.max(0, end - Date.now());
+  const m = Math.floor(left / 60000), s = Math.floor((left % 60000) / 1000);
+  document.getElementById("t").textContent =
+    String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  document.getElementById("b").style.width = (100 * (1 - left / total)) + "%";
+  if (left <= 0) { clearInterval(timer); document.getElementById("t").textContent = "Done";
+    beep(); }
+}
+const timer = setInterval(tick, 1000); tick();
+</script>"""
+
+
+def _countdown(seconds_left: int, total_minutes: int, label: str, color: str) -> None:
+    """A live mm:ss countdown drawn in the browser (no reruns needed to tick)."""
+    page = (
+        _COUNTDOWN.replace("__LEFT__", str(max(0, int(seconds_left))))
+        .replace("__TOTAL__", str(max(1, int(total_minutes)) * 60))
+        .replace("__LABEL__", esc(label))
+        .replace("__COLOR__", color)
+    )
+    components.html(page, height=62)
+
+
+def _refresh_focus() -> None:
+    cached_focus.clear()
+    cached_calendar.clear()
+    cached_me.clear()
+
+
+def _stop_focus(token: str, automatic: bool) -> None:
+    """Stop (or finish) the running session; the server works out the minutes."""
+    try:
+        result = get_client().focus_stop(token)
+    except ApiError as err:
+        handle_api_error(err)
+        st.session_state.delete_error = str(err)
+        return
+    _refresh_focus()
+    minutes = int(result.get("minutes", 0))
+    if result.get("completed"):
+        st.session_state.break_until = time.time() + SHORT_BREAK * 60
+        st.session_state.flash = (
+            f"Focus session done: {minutes} min. Take a {SHORT_BREAK}-minute break."
+        )
+    elif minutes:
+        st.session_state.flash = f"Stopped. {minutes} min added to today."
+    elif not automatic:
+        st.session_state.flash = "Stopped. Under a minute, so nothing was added."
+
+
+@st.fragment(run_every=5)
+def _focus_watch(token: str, ends_at: float) -> None:
+    """Checks every few seconds whether the session is over, then records it."""
+    if time.time() >= ends_at:
+        _stop_focus(token, automatic=True)
+        st.rerun(scope="app")
+
+
+@st.fragment(run_every=5)
+def _break_watch(ends_at: float) -> None:
+    if time.time() >= ends_at:
+        st.session_state.pop("break_until", None)
+        st.session_state.flash = "Break over. Ready for another focus session?"
+        st.rerun(scope="app")
+
+
+def focus_panel(token: str) -> None:
+    """Pomodoro timer: pick a length, start, and the server records the minutes."""
+    try:
+        state = cached_focus(token)
+    except ApiError:
+        return
+    today = int(state.get("today_minutes", 0))
+    st.html(
+        '<div class="sna-focus-head" style="margin-top:.9rem">'
+        '<div class="sna-side-title">Focus timer</div>'
+        f"<small>Today: {esc(format_minutes(today))}</small></div>"
+    )
+    active = state.get("active")
+    if active:
+        left = int(active["seconds_left"])
+        _countdown(left, int(active["planned_minutes"]), "focusing", "#6B6F32")
+        _focus_watch(token, time.time() + left)
+        if st.button(
+            "Stop", icon=":material/stop_circle:", key="focus_stop", width="stretch",
+            help="Whole minutes so far are added to today.",
+        ):  # fmt: skip
+            _stop_focus(token, automatic=False)
+            st.rerun()
+        return
+    break_until = st.session_state.get("break_until")
+    if break_until and break_until > time.time():
+        _countdown(int(break_until - time.time()), SHORT_BREAK, "break", "#C9A36F")
+        _break_watch(float(break_until))
+        if st.button("Skip break", icon=":material/skip_next:", key="break_skip",
+                     width="stretch"):  # fmt: skip
+            st.session_state.pop("break_until", None)
+            st.rerun()
+        return
+    choices = [int(c) for c in state.get("choices", [15, 25, 50])]
+    length = st.segmented_control(
+        "Focus length",
+        choices,
+        default=25 if 25 in choices else choices[0],
+        format_func=lambda m: f"{m} min",
+        key="focus_len",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    if st.button(
+        "Start focus", icon=":material/timer:", key="focus_start", type="primary",
+        width="stretch",
+    ):  # fmt: skip
+        try:
+            get_client().focus_start(token, int(length or 25))
+        except ApiError as err:
+            handle_api_error(err)
+            st.toast(str(err), icon=":material/error:")
+            return
+        st.session_state.pop("break_until", None)
+        _refresh_focus()
+        st.rerun()
+
+
+# --------------------------------------------------------------------------- calendar
+def _shift_month(month: str, step: int) -> str:
+    year, mon = (int(x) for x in month.split("-"))
+    index = year * 12 + (mon - 1) + step
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def _level(minutes: int) -> str:
+    if minutes <= 0:
+        return ""
+    if minutes < 25:
+        return "l1"
+    if minutes < 60:
+        return "l2"
+    return "l3" if minutes < 120 else "l4"
+
+
+def calendar_panel(token: str) -> None:
+    """Month view: each day shaded by focus minutes, a dot for study actions, totals."""
+    month = st.session_state.get("cal_month")
+    try:
+        cal = cached_calendar(token, month)
+    except ApiError:
+        return
+    month = str(cal["month"])
+    st.html('<div class="sna-side-title" style="margin-top:.9rem">Calendar</div>')
+    with st.container(key="calnav"):
+        prev, title, nxt = st.columns([1, 4, 1], vertical_alignment="center")
+        if prev.button("", icon=":material/chevron_left:", key="cal_prev", help="Previous month"):
+            st.session_state.cal_month = _shift_month(month, -1)
+            st.rerun()
+        label = datetime.strptime(month + "-01", "%Y-%m-%d").strftime("%B %Y")
+        title.html(f'<div class="sna-cal-month">{esc(label)}</div>')
+        at_today = month >= str(cal["today"])[:7]
+        if nxt.button("", icon=":material/chevron_right:", key="cal_next", help="Next month",
+                      disabled=at_today):  # fmt: skip
+            st.session_state.cal_month = _shift_month(month, 1)
+            st.rerun()
+    cells = ["<b>M</b><b>T</b><b>W</b><b>T</b><b>F</b><b>S</b><b>S</b>"]
+    cells += ['<span class="blank"></span>'] * int(cal["first_weekday"])
+    for d in cal["days"]:
+        minutes, actions = int(d["minutes"]), int(d["actions"])
+        classes = " ".join(
+            c
+            for c in (
+                _level(minutes),
+                "act" if actions else "",
+                "today" if d["today"] else "",
+                "future" if d["future"] else "",
+            )
+            if c
+        )
+        when = datetime.strptime(d["day"], "%Y-%m-%d").strftime("%a %d %b")
+        tip = f"{when}: {format_minutes(minutes)} focus"
+        if d["sessions"]:
+            tip += f" ({plural(int(d['sessions']), 'session')})"
+        tip += f", {plural(actions, 'study action')}"
+        cells.append(f'<span class="{classes}" title="{esc(tip)}">{int(d["day"][-2:])}</span>')
+    short = datetime.strptime(month + "-01", "%Y-%m-%d").strftime("%b")
+    st.html(
+        f'<div class="sna-cal">{"".join(cells)}</div>'
+        '<div class="sna-cal-key">Less <i style="background:#ECE9D2"></i>'
+        '<i style="background:#D3D3A6"></i><i style="background:#A3A766"></i>'
+        '<i style="background:#6B6F32"></i> More focus · dot = studied</div>'
+        '<div class="sna-cal-sum">'
+        f"<div><b>{esc(format_minutes(int(cal['today_minutes'])))}</b><small>today</small></div>"
+        f"<div><b>{esc(format_minutes(int(cal['week_minutes'])))}</b><small>this week</small>"
+        "</div>"
+        f"<div><b>{esc(format_minutes(int(cal['month_minutes'])))}</b><small>in {esc(short)}"
+        "</small></div></div>"
+    )
+
+
 # --------------------------------------------------------------------------- sidebar
 def _delete_now(doc_id: str, filename: str) -> None:
     """Menu callback: delete this document right away.
@@ -1137,16 +1406,25 @@ def sidebar(
     """
     with st.sidebar:
         user_card(me)
+        on_chat = st.session_state.get("view", "chat") == "chat"
         if st.button(
             "New chat",
             icon=":material/add_comment:",
             use_container_width=True,
-            disabled=not st.session_state.get("messages"),
+            # Usable whenever it changes something: a chat to clear, or another page open.
+            disabled=on_chat and not st.session_state.get("messages"),
         ):
             st.session_state.messages = []
             st.session_state.focus = []
             st.session_state.view = "chat"
             st.rerun()
+
+        token = current_token()
+        if me and token and not me["user"]["is_guest"]:
+            focus_panel(token)
+            calendar_panel(token)
+        elif me:
+            st.caption("Create a free account to use the focus timer and calendar.")
 
         title = f"Library · {len(docs)}" if docs else "Library"
         st.html(f'<div class="sna-side-title" style="margin-top:.9rem">{title}</div>')

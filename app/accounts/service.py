@@ -113,6 +113,10 @@ _ACTIVITY_SQL: dict[str, str] = {
     "uploads": "INSERT INTO activity (user_id, day, uploads) VALUES (?, ?, 1) "
     "ON CONFLICT (user_id, day) DO UPDATE SET uploads = activity.uploads + 1",
 }
+# A study day with no counted action (e.g. only focus time): the row's existence is the mark.
+_MARK_ACTIVE_SQL = (
+    "INSERT INTO activity (user_id, day) VALUES (?, ?) ON CONFLICT (user_id, day) DO NOTHING"
+)
 # Fully static SQL (no text is built at runtime); keep the two column lists in step.
 _SELECT_USER = (
     "SELECT "
@@ -707,6 +711,17 @@ class AccountService:
             conn.execute(
                 _ACTIVITY_SQL[kind], (principal.user_id, self._today(principal).isoformat())
             )
+
+    def mark_active(self, principal: Principal) -> None:
+        """Count today as a study day without adding an action (focus time; accounts only)."""
+        if principal.is_guest:
+            return
+        with self.db.connect() as conn:
+            conn.execute(_MARK_ACTIVE_SQL, (principal.user_id, self._today(principal).isoformat()))
+
+    def now(self) -> float:
+        """The service clock (epoch seconds); injectable in tests."""
+        return self._clock()
 
     def stats(self, principal: Principal) -> dict[str, Any]:
         """Streak, this week's strip, today's goal progress and lifetime totals."""
