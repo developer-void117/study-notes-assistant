@@ -1,5 +1,8 @@
 # Study Notes Assistant
 
+**[Try the live app](https://study-notes-assistant-hy54lsjoete95hbfbbhmuh.streamlit.app/)**: sign up, or continue as a guest (2 free prompts).
+If it shows a "wake up" screen, it was asleep after 12 quiet hours; it is ready in about 30 seconds.
+
 Upload your course PDFs, ask questions, and get answers **only from your notes**, with
 the source file of every claim.
 
