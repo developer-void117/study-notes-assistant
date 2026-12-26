@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from app.rag.prompt import neutralize
+from app.rag.prompt import neutralize, strip_page_refs
 
 MAX_QUESTIONS = 10
 WORDS_PER_QUESTION = 80  # a 400-word PDF supports about 5 good questions
@@ -34,7 +34,8 @@ use outside knowledge. If the document supports fewer good questions than asked,
 fewer questions; never invent facts or pad with trivia.
 3. Each question has exactly 4 distinct options and exactly one correct option. Wrong options \
 must be plausible but clearly wrong according to the document.
-4. Explanations are 1-2 sentences saying why the answer is right, based on the document.
+4. Explanations are 1-2 sentences saying why the answer is right, based on the document. \
+Never mention page numbers such as (p. 3) in questions, options or explanations.
 5. "topic" is a short name (1-4 words) for the concept tested. Reuse a name from the given \
 topic list whenever it fits, spelled exactly the same.
 6. "page" is the page attribute of the <page> the answer comes from, or null.
@@ -90,7 +91,7 @@ def build_quiz_prompt(
 
 def _clean(value: Any, limit: int) -> str:
     text = unicodedata.normalize("NFKC", str(value or ""))
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    text = strip_page_refs(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text))
     return re.sub(r"[ \t]+", " ", text).strip()[:limit]
 
 

@@ -351,7 +351,7 @@ def test_quiz_one_question_at_a_time_then_summary(
         return {
             "correct": chosen == 0,
             "answer_index": 0,
-            "explanation": "Because the notes say so.",
+            "explanation": "Because the notes say so. (p. 2)",
             "topic": "x",
             "page": 2,
             "next_review": "2027-03-02",
@@ -384,6 +384,8 @@ def test_quiz_one_question_at_a_time_then_summary(
     at.radio[0].set_value(0).run()  # right
     next(b for b in at.button if b.label == "Check answer").click().run()
     assert any("Correct!" in s.value for s in at.success)
+    feedback = [m.value for m in [*at.success, *at.error]]
+    assert feedback and not any("p. 2" in v for v in feedback)  # BUG-053: no page numbers
     next(b for b in at.button if b.label == "See results").click().run()
     assert not at.exception
     assert any("Topics missed:** Genetics" in m.value for m in at.markdown)

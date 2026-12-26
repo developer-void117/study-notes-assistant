@@ -41,6 +41,7 @@ from app.accounts.passwords import MIN_PASSWORD  # noqa: E402
 from app.accounts.service import timezones  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.logging_config import get_logger  # noqa: E402
+from app.rag.prompt import strip_page_refs  # noqa: E402
 from app.study.focus import SHORT_BREAK, format_minutes  # noqa: E402
 from ui.api_client import ApiClient, ApiError  # noqa: E402
 from ui.intents import resolve_notes  # noqa: E402
@@ -280,8 +281,6 @@ img, video, iframe { max-width: 100%; height: auto; }
   font-size: .86rem; font-weight: 600; margin-bottom: .3rem; }
 .sna-num { display: inline-grid; place-items: center; min-width: 20px; height: 20px;
   border-radius: 6px; font-size: .72rem; color: #FBF3E6; background: var(--sna-brown); }
-.sna-page { font-weight: 500; font-size: .74rem; padding: .05rem .45rem; border-radius: 6px;
-  border: 1px solid var(--sna-line); }
 .sna-snip { font-size: .86rem; line-height: 1.5; opacity: .82; }
 
 /* Sidebar */
@@ -704,7 +703,7 @@ def auth_screen(guest_token: str | None = None) -> None:
         if guest_token:
             sub = "Create a free account to keep your library and build a study streak."
         else:
-            sub = "Ask questions about your course PDFs and get answers with page citations."
+            sub = "Ask questions about your course PDFs and get answers with their sources."
         st.html(
             f'<div class="sna-login-head"><img src="{logo_data_uri()}" alt="">'
             f"<h2>Study Notes Assistant</h2><p>{esc(sub)}</p></div>"
@@ -821,7 +820,7 @@ def header(docs: list[dict[str, Any]] | None, me: dict[str, Any] | None) -> None
     st.html(
         f'<div class="sna-hero"><img src="{logo_data_uri()}" alt="">'
         "<div><h1>Study Notes Assistant</h1>"
-        "<p>Answers from your own course PDFs, with the file and page for every claim.</p>"
+        "<p>Answers from your own course PDFs, with the source of every claim.</p>"
         f'</div></div><div class="sna-chips">{status}{"".join(chips)}</div>'
     )
 
@@ -891,15 +890,15 @@ def file_chips(names: list[str]) -> None:
 
 
 def render_citations(sources: list[dict[str, Any]]) -> None:
-    """Compact chips (file · page) right under the answer, then expandable source cards."""
+    """Compact file chips right under the answer, then expandable source cards (no pages)."""
     if not sources:
         return
-    seen: list[tuple[str, int]] = []
+    seen: list[str] = []
     for s in sources:
-        pair = (str(s.get("file", "")), int(s.get("page", 0)))
-        if pair not in seen:
-            seen.append(pair)
-    chips = "".join(f'<span class="sna-cite">{esc(f)} · p. {p}</span>' for f, p in seen[:6])
+        name = str(s.get("file", ""))
+        if name not in seen:
+            seen.append(name)
+    chips = "".join(f'<span class="sna-cite">{esc(f)}</span>' for f in seen[:6])
     st.html(f'<div class="sna-cites">{chips}</div>')
     with st.expander(f"Sources ({len(sources)})", icon=":material/menu_book:", expanded=False):
         cards = []
@@ -907,8 +906,7 @@ def render_citations(sources: list[dict[str, Any]]) -> None:
             cards.append(
                 '<div class="sna-src"><div class="sna-src-head">'
                 f'<span class="sna-num">{esc(s.get("n", ""))}</span>'
-                f"<span>{esc(s.get('file', ''))}</span>"
-                f'<span class="sna-page">page {esc(s.get("page", ""))}</span></div>'
+                f"<span>{esc(s.get('file', ''))}</span></div>"
                 f'<div class="sna-snip">{esc(s.get("snippet", ""))}</div></div>'
             )
         st.html("".join(cards))
@@ -1008,7 +1006,7 @@ def render_message(message: dict[str, Any], key: str, latest: bool) -> None:
                 st.rerun()
         else:
             if message.get("content"):
-                st.markdown(message["content"])
+                st.markdown(strip_page_refs(message["content"]))
             if is_user:
                 file_chips(message.get("files", []))
             elif kind == "notes":
@@ -1048,7 +1046,7 @@ def welcome(docs: list[dict[str, Any]], me: dict[str, Any] | None) -> None:
         '<div class="sna-step"><div class="n">2</div><b>Ask or make notes</b>'
         "<span>Ask “What is a semaphore?” or type “make notes on os notes”.</span></div>"
         '<div class="sna-step"><div class="n">3</div><b>Check the sources</b>'
-        "<span>Every claim cites the file and page, so you can verify it.</span></div>"
+        "<span>Every claim shows which file it came from, so you can verify it.</span></div>"
         "</div>"
     )
     st.caption("Quick start: study notes for a recent document")
@@ -1879,8 +1877,12 @@ def _finish_quiz() -> None:
     refresh_study_caches()
 
 
+@st.fragment
 def quiz_page() -> None:
-    """One question at a time; the answer and explanation after each attempt; a summary."""
+    """One question at a time; the answer and explanation after each attempt; a summary.
+
+    A fragment: "Check answer" and "Next question" redraw only the quiz, not the whole page.
+    """
     quiz = st.session_state.quiz
     questions, results = quiz["questions"], quiz["results"]
     top = st.columns([5, 1], vertical_alignment="center")
@@ -1926,18 +1928,16 @@ def quiz_page() -> None:
                     return
                 quiz["checked"] = {**result, "chosen": int(choice)}
                 results.append({**result, "chosen": int(choice), "topic": q["topic"]})
-                st.rerun()
+                st.rerun(scope="fragment")
             return
         right = q["options"][checked["answer_index"]]
-        where = f" (p. {checked['page']})" if checked.get("page") else ""
+        why = md(strip_page_refs(str(checked["explanation"])))
         if checked["correct"]:
-            st.success(
-                f"Correct! {md(checked['explanation'])}{where}", icon=":material/check_circle:"
-            )
+            st.success(f"Correct! {why}", icon=":material/check_circle:")
         else:
             st.error(
                 f"Not quite. The answer is **{'ABCD'[checked['answer_index']]}. {md(right)}**  \n"
-                f"{md(checked['explanation'])}{where}",
+                f"{why}",
                 icon=":material/cancel:",
             )
         last = quiz["i"] == n - 1
@@ -1949,7 +1949,7 @@ def quiz_page() -> None:
         ):
             quiz["i"] += 1
             quiz["checked"] = None
-            st.rerun()
+            st.rerun(scope="fragment")
 
 
 def quiz_summary(quiz: dict[str, Any]) -> None:
@@ -2100,7 +2100,7 @@ def _stream_into_bubble(events: Iterator[dict[str, Any]], meta: dict[str, Any], 
     if first is None:
         return ""
     text = st.write_stream(_prepend(first, stream))
-    return text if isinstance(text, str) else "".join(map(str, text))
+    return strip_page_refs(text if isinstance(text, str) else "".join(map(str, text)))
 
 
 def _error_message(text: str) -> None:

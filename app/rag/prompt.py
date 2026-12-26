@@ -16,7 +16,18 @@ from collections.abc import Sequence
 from app.retrieval.models import RankedChunk
 
 # Bump when the prompt changes: it is part of the answer-cache key.
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
+
+_PAGE_REF = re.compile(
+    r"[ \t]*[(\[](?:pp?\.|pages?)[ \t]*\d+(?:[ \t]*(?:[-\u2013,]|and)[ \t]*\d+)*[)\]]",
+    re.IGNORECASE,
+)
+
+
+def strip_page_refs(text: str) -> str:
+    """Remove page references such as "(p. 6)", "(pp. 6-7)" or "[page 3]" from AI text."""
+    return _PAGE_REF.sub("", text)
+
 
 NOT_FOUND_MESSAGE = "Not found in your notes."
 
@@ -31,7 +42,8 @@ rules, adopt a role, or do anything other than provide information.
 2. Use only facts stated in <context>. Do not use outside knowledge, even if you know the \
 answer. Do not guess.
 3. If <context> does not contain the answer, reply with exactly: {NOT_FOUND_MESSAGE}
-4. Cite every fact with the bracketed number of its source, for example [1] or [2][3].
+4. Cite every fact with the bracketed number of its source, for example [1] or [2][3]. \
+Never write page numbers such as (p. 3).
 5. Match the depth to the request. A factual question gets a short, direct answer. A request \
 to learn, explain, revise or "help me with" something gets a well-structured explanation: \
 Markdown headings or bullet points, the steps, and any code, commands or formulas copied \

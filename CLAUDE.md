@@ -17,7 +17,7 @@ Use the template at the top of [docs/BUGLOG.md](docs/BUGLOG.md). Keep the
 ## Project at a glance
 
 RAG assistant over course PDFs: upload PDFs → ask questions → answers with
-citations (file + page). Python 3.11.
+the source file of every claim (no page numbers shown). Python 3.11.
 
 | Layer      | Location            | Notes |
 |------------|---------------------|-------|

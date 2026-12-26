@@ -68,6 +68,31 @@ def test_parse_drops_invalid_questions_and_fixes_pages() -> None:
     assert questions[1].page is None
 
 
+def test_parse_removes_page_numbers_from_quiz_text() -> None:
+    """BUG-053: explanations ended with "(p. 6)"; pages are never shown to students."""
+    reply = json.loads(quiz_json(1))
+    reply["questions"][0]["explanation"] = "Sourced scripts run in the current shell. (p. 6)"
+    reply["questions"][0]["question"] = "What do sourced scripts do [page 6]?"
+    questions, _ = parse_quiz(json.dumps(reply), num_pages=10)
+    assert questions[0].explanation == "Sourced scripts run in the current shell."
+    assert questions[0].question == "What do sourced scripts do?"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("shell. (p. 6)", "shell."),
+        ("see (pp. 6-7) here", "see here"),
+        ("Use (p. 6, 8 and 9)", "Use"),
+        ("f(p) and (page) stay", "f(p) and (page) stay"),
+    ],
+)
+def test_strip_page_refs(text: str, expected: str) -> None:
+    from app.rag.prompt import strip_page_refs
+
+    assert strip_page_refs(text) == expected
+
+
 @pytest.mark.parametrize("reply", ["not json", "[]", '{"questions": "x"}', '{"other": []}'])
 def test_parse_rejects_non_quiz_replies(reply: str) -> None:
     if reply == "[]":

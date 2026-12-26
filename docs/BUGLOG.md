@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-053: Page numbers like "(p. 6)" showed up across the app
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: Quiz feedback ended with "(p. 6)", answer chips read "file · p. 3" and source cards had a "page 3" badge. The user wants no page numbers anywhere.
+- Error: none (unwanted output)
+- Root cause: The original spec asked for file + page citations, so the UI appended the stored page to quiz explanations, chips and cards, and nothing stopped the AI from writing "(p. N)" in its own text.
+- Fix: Removed every page display in `ui/streamlit_app.py` (quiz feedback, chips deduplicated by file, source cards, three subtitles). Added `strip_page_refs` in `app/rag/prompt.py`, applied to quiz text during validation (`app/study/quiz.py`) and to chat answers when shown; both prompts now forbid page numbers (answer prompt v4). Pages are still stored internally. Also made the quiz a Streamlit fragment so "Check answer" and "Next question" redraw only the quiz.
+- Regression test: `tests/test_quiz.py::test_parse_removes_page_numbers_from_quiz_text`, `tests/test_quiz.py::test_strip_page_refs`, quiz feedback assertion in `tests/test_ui.py::test_quiz_one_question_at_a_time_then_summary`
+- Lesson: When a display rule changes, grep the UI for every place the field is rendered, and clean AI text at the boundary rather than trusting the prompt alone.
+
 ## BUG-052: Live Google sign-in had no ID token (missing setting in my deploy steps)
 - Date: 2026-12-26
 - Stage: docs / UI
