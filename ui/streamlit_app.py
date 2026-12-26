@@ -90,6 +90,13 @@ def _secrets_dict() -> dict[str, Any]:
         return {}
 
 
+PASSWORD_HELP = (
+    f"At least {MIN_PASSWORD} characters. Avoid common passwords, sequences like 12345678, "
+    "repeated characters and your username. A short phrase is easy to remember and hard "
+    "to guess."
+)
+
+
 def google_problem() -> str | None:
     """Why Sign in with Google is off (None when fully configured). Never includes values."""
     raw = _secrets_dict()
@@ -736,7 +743,7 @@ def auth_screen(guest_token: str | None = None) -> None:
                 type="password",
                 key="su_pass",
                 autocomplete="new-password",
-                help=f"At least {MIN_PASSWORD} characters. A short phrase is easy to remember.",
+                help=PASSWORD_HELP,
             )
             confirm = st.text_input(
                 "Confirm password", type="password", key="su_confirm", autocomplete="new-password"
@@ -1718,7 +1725,7 @@ def profile_page(me: dict[str, Any]) -> None:
             "New password",
             type="password",
             autocomplete="new-password",
-            help=f"At least {MIN_PASSWORD} characters.",
+            help=PASSWORD_HELP,
         )
         again = st.text_input("Confirm new password", type="password", autocomplete="new-password")
         st.caption("Changing your password signs you out everywhere else.")

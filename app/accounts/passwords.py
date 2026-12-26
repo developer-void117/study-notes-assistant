@@ -162,11 +162,57 @@ def password_problem(password: str, username: str = "") -> str | None:
     if len(password) > MAX_PASSWORD:
         return f"Use at most {MAX_PASSWORD} characters."
     lowered = password.lower()
-    if lowered in _COMMON or len(set(lowered)) <= 2:
-        return "That password is too common. Try a phrase only you would think of."
+    if _is_sequence(lowered):
+        return (
+            "That is a simple sequence (like 12345678, abcdefgh or qwertyui) and is among "
+            "the first things attackers try. Use words or characters that don't follow on."
+        )
+    if lowered in _COMMON:
+        return (
+            "That is one of the most-used passwords, so it would be guessed within seconds. "
+            "Try a short phrase only you would think of, like a line about your day."
+        )
+    if len(set(lowered)) <= 2:
+        return (
+            "That uses only one or two different characters (like aaaaaaaa or 12121212). "
+            "Mix in different letters, numbers or words."
+        )
+    if _is_repeated_chunk(lowered):
+        return (
+            "That repeats the same short chunk (like abcabcabc). Try a phrase or a mix that "
+            "doesn't repeat."
+        )
     if username and len(username) >= 3 and username in lowered:
-        return "Your password must not contain your username."
+        return "Your password must not contain your username, since that is the first guess."
     return None
+
+
+_SEQUENCES = (
+    "0123456789",
+    "abcdefghijklmnopqrstuvwxyz",
+    "qwertyuiopasdfghjklzxcvbnm",
+    "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
+)
+
+
+def _is_sequence(lowered: str) -> bool:
+    """True for a straight run on the keyboard or alphabet, forwards or backwards."""
+    for seq in _SEQUENCES:
+        doubled = seq + seq  # lets runs wrap around, e.g. 7890123
+        if lowered in doubled or lowered in doubled[::-1]:
+            return True
+    return False
+
+
+def _is_repeated_chunk(lowered: str) -> bool:
+    """True when the password is one chunk of 1-4 characters repeated (abcabcabc)."""
+    for size in range(1, 5):
+        if len(lowered) < size * 2:
+            break
+        chunk = lowered[:size]
+        if (chunk * (len(lowered) // size + 1))[: len(lowered)] == lowered:
+            return True
+    return False
 
 
 def hash_password(password: str) -> str:
