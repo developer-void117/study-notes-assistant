@@ -55,8 +55,11 @@ def make_service(tmp_path: Path, clock: Clock | None = None, **overrides: object
 @pytest.mark.parametrize(
     ("password", "problem"),
     [
-        ("short", "at least 10"),
+        ("short", "at least 8"),
+        ("7chars!", "at least 8"),
         ("password123", "too common"),
+        ("password", "too common"),
+        ("12345678", "too common"),
         ("aaaaaaaaaaaa", "too common"),
         ("my name is alice99!", "username"),
         ("x" * 129, "at most"),
@@ -363,3 +366,33 @@ def test_activity_feeds_stats_in_the_users_timezone(tmp_path: Path) -> None:
             "SELECT COUNT(*) FROM activity WHERE user_id = ?", (guest.user_id,)
         ).fetchone()
     assert rows[0] == 0
+
+
+def test_citations_show_each_users_own_file_name(tmp_path: Path) -> None:
+    """Regression test for BUG-035: a shared PDF's citations showed the first uploader's name."""
+    client, container, _ = make_client(tmp_path)
+    other = client.post(
+        "/auth/register", json={"username": "second", "password": PASSWORD}, headers=HEADERS
+    ).json()["token"]
+    theirs = {**HEADERS, "Authorization": f"Bearer {other}"}
+    data = pdf("Deadlocks")
+    first = client.post(
+        "/ingest", files={"file": ("first.pdf", data, "application/pdf")}, headers=HEADERS
+    ).json()
+    client.post("/ingest", files={"file": ("mine.pdf", data, "application/pdf")}, headers=theirs)
+    doc_id = first["doc_id"]
+    user = container.accounts.authenticate(other)
+    assert user is not None
+
+    stored = {"n": 1, "file": "first.pdf", "page": 1, "doc_id": doc_id}
+    events = iter(
+        [
+            {"type": "sources", "sources": [stored]},
+            {"type": "notes", "notes": {"doc_id": doc_id, "file": "first.pdf"}},
+            {"type": "done", "sources": [stored, {"n": 2, "file": "x.pdf", "doc_id": "?"}]},
+        ]
+    )
+    out = list(container._own_names(user, events))
+    assert out[0]["sources"][0]["file"] == "mine.pdf"
+    assert out[1]["notes"]["file"] == "mine.pdf"
+    assert [s["file"] for s in out[2]["sources"]] == ["mine.pdf", "x.pdf"]

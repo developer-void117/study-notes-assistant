@@ -65,6 +65,7 @@ class SourceOut(BaseModel):
     chunk_id: str
     score: float | None
     snippet: str
+    doc_id: str = ""
 
 
 class AskResponse(BaseModel):

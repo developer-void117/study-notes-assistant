@@ -16,14 +16,56 @@ import unicodedata
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
-MIN_PASSWORD = 10
+MIN_PASSWORD = 8
 MAX_PASSWORD = 128  # Argon2 accepts more, but bounding the work per request matters
 _USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$")  # 3-32 characters
 _RESERVED = {"admin", "administrator", "root", "guest", "support", "system", "null", "api"}
 
-# Very common passwords of 10+ characters (shorter ones already fail the length rule).
+# Very common passwords of 8+ characters (shorter ones already fail the length rule).
 _COMMON = frozenset(
     [
+        "password",
+        "password1",
+        "password!",
+        "passw0rd",
+        "p@ssw0rd",
+        "p@ssword",
+        "12345678",
+        "123456789",
+        "87654321",
+        "11111111",
+        "00000000",
+        "12341234",
+        "11223344",
+        "1q2w3e4r",
+        "qwertyui",
+        "qwerty12",
+        "qwerty123",
+        "asdfghjk",
+        "abcd1234",
+        "abc12345",
+        "abcdefgh",
+        "iloveyou",
+        "iloveyou1",
+        "letmein1",
+        "welcome1",
+        "sunshine",
+        "princess",
+        "football",
+        "baseball",
+        "superman",
+        "trustno1",
+        "starwars",
+        "computer",
+        "internet",
+        "whatever",
+        "changeme",
+        "secret12",
+        "dragon12",
+        "monkey12",
+        "admin123",
+        "admin1234",
+        "studynote",
         "1234567890",
         "0123456789",
         "0987654321",

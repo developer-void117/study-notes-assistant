@@ -33,8 +33,8 @@ from app.rag.prompt import (
     NOTES_SYSTEM_PROMPT,
     PROMPT_VERSION,
     SYSTEM_PROMPT,
+    build_context_prompt,
     build_notes_prompt,
-    build_prompt,
     cited_numbers,
     is_not_found,
 )
@@ -57,6 +57,38 @@ class Source:
     chunk_id: str
     score: float | None
     snippet: str
+    doc_id: str = ""  # lets callers show each user their own file name
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """One numbered source in the prompt: a whole page, or one retrieved chunk."""
+
+    doc_id: str
+    file: str
+    page: int
+    text: str
+    chunk_id: str
+    score: float | None
+
+
+def _snippet(text: str) -> str:
+    return (text[:280] + "...") if len(text) > 280 else text
+
+
+def _entry_sources(entries: list[_Entry]) -> list[Source]:
+    return [
+        Source(
+            n=i,
+            file=e.file,
+            page=e.page,
+            chunk_id=e.chunk_id,
+            score=round(e.score, 3) if e.score is not None else None,
+            snippet=_snippet(e.text),
+            doc_id=e.doc_id,
+        )
+        for i, e in enumerate(entries, start=1)
+    ]
 
 
 @dataclass
@@ -72,18 +104,9 @@ class AnswerResult:
     retry_after: float | None = None
 
 
-def _sources(chunks: list[RankedChunk]) -> list[Source]:
-    return [
-        Source(
-            n=i,
-            file=r.chunk.source,
-            page=r.chunk.page,
-            chunk_id=r.chunk.chunk_id,
-            score=round(r.score, 3) if r.score is not None else None,
-            snippet=(r.chunk.text[:280] + "...") if len(r.chunk.text) > 280 else r.chunk.text,
-        )
-        for i, r in enumerate(chunks, start=1)
-    ]
+def _chunk_entry(r: RankedChunk) -> _Entry:
+    c = r.chunk
+    return _Entry(c.doc_id, c.source, c.page, c.text, c.chunk_id, r.score)
 
 
 def _cited(answer: str, sources: list[Source]) -> list[Source]:
@@ -160,12 +183,18 @@ class RAGService:
             return
 
         chunks = result.chunks[: self.settings.context_top_k]
-        sources = _sources(chunks)
+        whole = self._whole_documents(chunks)
+        if whole is None:  # passages only (no registry, turned off, or nothing fits)
+            entries = [_chunk_entry(r) for r in chunks]
+            used_ids = [c.chunk.chunk_id for c in chunks]
+            max_out = self.settings.gemini_max_output_tokens
+        else:
+            entries, used_ids = whole
+            max_out = self.settings.full_doc_max_output_tokens
+        sources = _entry_sources(entries)
         yield {"type": "sources", "sources": [asdict(s) for s in sources]}
 
-        key = AnswerCache.make_key(
-            question, [c.chunk.chunk_id for c in chunks], self.settings.gemini_model, PROMPT_VERSION
-        )
+        key = AnswerCache.make_key(question, used_ids, self.settings.gemini_model, PROMPT_VERSION)
         hit = self._from_cache(key, started)
         if hit:
             yield from hit
@@ -179,7 +208,7 @@ class RAGService:
             if hit:
                 yield from hit
                 return
-            yield from self._generate(question, chunks, sources, key, started)
+            yield from self._generate(question, entries, sources, key, started, max_out)
         finally:
             if acquired:
                 self._release_flight(key, lock)
@@ -196,18 +225,71 @@ class RAGService:
             self._done(status, True, cached.payload.get("sources", []), {}, started),
         ]
 
+    def _whole_documents(self, top: list[RankedChunk]) -> tuple[list[_Entry], list[str]] | None:
+        """Every page of the documents the search found, if they fit the token budget.
+
+        Search only decides WHICH documents are relevant; the model then reads them in full,
+        so questions like "list all the coding questions" see every page, not 5 chunks.
+        Documents are taken in rank order while they fit ``FULL_DOC_MAX_TOKENS`` (and 60% of
+        the per-minute budget); one that doesn't fit is represented by its retrieved chunks.
+        Returns ``(entries, chunk ids used)`` or None when no whole document fits.
+        """
+        if not self.settings.answer_full_documents or self.registry is None or not top:
+            return None
+        budget = min(self.settings.full_doc_max_tokens, int(self.settings.gemini_tpm * 0.6))
+        order = list(dict.fromkeys(r.chunk.doc_id for r in top))
+        entries: list[_Entry] = []
+        used_ids: list[str] = []
+        included: set[str] = set()
+        spent = 0
+        for doc_id in order:
+            doc_chunks = list(self.registry.iter_chunks(doc_id))
+            cost = sum(len(c.text) // 4 + 8 for c in doc_chunks)
+            if not doc_chunks or spent + cost > budget:
+                continue
+            spent += cost
+            included.add(doc_id)
+            pages: dict[int, list[str]] = {}
+            first_id: dict[int, str] = {}
+            for c in doc_chunks:
+                pages.setdefault(c.page, []).append(c.text)
+                first_id.setdefault(c.page, c.chunk_id)
+                used_ids.append(c.chunk_id)
+            name = doc_chunks[0].source
+            entries.extend(
+                _Entry(doc_id, name, page, "\n".join(texts), first_id[page], None)
+                for page, texts in sorted(pages.items())
+            )
+        if not included:
+            return None
+        for r in top:  # passages from documents too large to send whole
+            if r.chunk.doc_id not in included:
+                entries.append(_chunk_entry(r))
+                used_ids.append(r.chunk.chunk_id)
+        log.info(
+            "answer_whole_documents", documents=len(included), sources=len(entries), tokens=spent
+        )
+        return entries, used_ids
+
     def _generate(
         self,
         question: str,
-        chunks: list[RankedChunk],
+        entries: list[_Entry],
         sources: list[Source],
         key: str,
         started: float,
+        max_output_tokens: int | None = None,
     ) -> Iterator[Event]:
         if self.counter.is_exhausted():
             yield self._error(LLMQuotaExhaustedError(self.counter.limit_message()))
             return
-        streamed = yield from self._stream_llm(SYSTEM_PROMPT, build_prompt(question, chunks))
+        prompt = build_context_prompt(question, [(e.file, e.page, e.text) for e in entries])
+        max_out = (
+            max_output_tokens
+            if max_output_tokens and max_output_tokens != self.settings.gemini_max_output_tokens
+            else None
+        )
+        streamed = yield from self._stream_llm(SYSTEM_PROMPT, prompt, max_out)
         if streamed is None:
             return
         answer, usage, finish = streamed

@@ -132,6 +132,24 @@ class Settings(BaseSettings):
     context_top_k: int = Field(
         default=5, ge=1, le=20, description="Chunks sent to Gemini per question."
     )
+    answer_full_documents: bool = Field(
+        default=True,
+        description="Answer from the WHOLE documents that the search found relevant (page by "
+        "page), not only the top chunks, when they fit FULL_DOC_MAX_TOKENS.",
+    )
+    full_doc_max_tokens: int = Field(
+        default=100_000,
+        ge=2_000,
+        le=900_000,
+        description="Most document text sent with one question (~200 pages). Also capped at 60% "
+        "of GEMINI_TPM. Documents that don't fit are represented by their top chunks.",
+    )
+    full_doc_max_output_tokens: int = Field(
+        default=1500,
+        ge=256,
+        le=8192,
+        description="Answer length cap when whole documents are read (lists can be long).",
+    )
     relevance_threshold: float = Field(
         default=0.56,
         ge=-1.0,

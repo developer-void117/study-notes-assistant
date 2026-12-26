@@ -46,7 +46,7 @@ citations (file + page) for every claim.
 | Tests | **265** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
-| Engineering log | [34 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
+| Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
 
 ## Contents
 
@@ -84,7 +84,8 @@ flowchart LR
         rr --> g{similarity >=<br/>threshold?}
         g -- no --> nf[Not found in<br/>your notes]
         g -- yes --> ac{answer<br/>cache hit?}
-        ac -- no --> q[Quota guard<br/>RPM/TPM sliding window +<br/>daily counter]
+        ac -- no --> wd[Whole documents of<br/>the top hits, page by page<br/>if they fit 100k tokens]
+        wd --> q[Quota guard<br/>RPM/TPM sliding window +<br/>daily counter]
         q --> llm[Gemini<br/>Flash-Lite]
     end
 
@@ -375,8 +376,17 @@ trade-offs are real and handled explicitly:
 **Hybrid search, no reranker.** Vectors catch paraphrases ("Which states can a process be
 in?"); BM25 catches exact terms, acronyms and names. Reciprocal rank fusion (k = 60) merges the
 two without calibrating their scores. Gemini has no reranking model, and using the answer model
-to rerank would cost a request per question, so the top 5 fused chunks go straight to the
-prompt. On the eval set each strategy already reaches MRR 1.000.
+to rerank would cost a request per question, so the top 5 fused chunks decide relevance.
+On the eval set each strategy already reaches MRR 1.000.
+
+**Search picks the documents; the model reads them whole.** Five chunks are enough for "what
+is a semaphore?" but not for "show me all the coding questions": on a real 17-page past paper
+the answer listed 2 of 5 questions (BUG-036). Now the documents behind the top chunks are sent
+page by page (each page is a numbered source) while they fit `FULL_DOC_MAX_TOKENS` (100k, also
+capped at 60% of `GEMINI_TPM`); a document that doesn't fit is represented by its retrieved
+chunks. It is still one request per question, the answer cache key covers every chunk sent,
+and the same question now lists all 5 questions in about 3 seconds. Turn it off with
+`ANSWER_FULL_DOCUMENTS=false`.
 
 **"Not found" threshold = 0.56 (cosine similarity).** Measured, not guessed (BUG-019): the
 highest out-of-scope question scored 0.553, the lowest answerable one 0.581. Below the threshold
@@ -394,7 +404,7 @@ clock skew and `check_gemini.py`.
 | Daily counter | SQLite or Postgres, survives restarts, resets at **midnight America/Los_Angeles** (Google's reset). At `GEMINI_RPD`, `/ask` returns *"Daily limit reached, resets at 1:30 PM IST (Dec 26)"* without calling Gemini; the embedding counter (`GEMINI_EMBED_RPD`, separate table) says *"Daily limit reached (embeddings), …"*. Every attempt, retries included, is counted. |
 | 429 handling | Reads `RetryInfo` from the error; up to 3 retries with exponential backoff + jitter (capped at 60 s). A per-day quota error marks the day as exhausted. Streams are retried only before the first token. |
 | Answer cache | Key = normalised question + retrieved chunk ids + model + prompt version, TTL 24 h. New notes change the chunk ids, so stale answers aren't served. |
-| Small prompts | Top 5 chunks, `GEMINI_MAX_OUTPUT_TOKENS=800`, no thinking budget sent to Gemini 3.x (BUG-017), token usage logged per request. |
+| Prompt size | Whole relevant documents up to 100k tokens (else top 5 chunks), `GEMINI_MAX_OUTPUT_TOKENS=800` (1500 when whole documents are read), no thinking budget sent to Gemini 3.x (BUG-017), token usage logged per request. |
 | Timeouts | Every call has a timeout; identical concurrent questions share one Gemini call (single-flight). |
 
 **Caching everywhere it pays.**

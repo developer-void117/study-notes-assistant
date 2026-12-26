@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 from app.accounts import AccountService, Principal
 from app.config import Settings
@@ -225,7 +226,30 @@ class Container:
     def user_ask(self, principal: Principal, question: str) -> Iterator[dict[str, object]]:
         """Answer events, searching only this user's library."""
         self.accounts.record_activity(principal, "questions")
-        return self.rag.stream_answer(question, doc_ids=self.accounts.doc_ids(principal))
+        events = self.rag.stream_answer(question, doc_ids=self.accounts.doc_ids(principal))
+        return self._own_names(principal, events)
+
+    def _own_names(
+        self, principal: Principal, events: Iterator[dict[str, object]]
+    ) -> Iterator[dict[str, object]]:
+        """Show each user the file names THEY gave their PDFs (BUG-035).
+
+        A PDF uploaded by two people is stored once, under the first uploader's name, and
+        cached answers are shared, so citations are renamed per user on the way out.
+        """
+        names = {str(d["doc_id"]): str(d["filename"]) for d in self.accounts.documents(principal)}
+
+        def rename(item: dict[str, Any]) -> dict[str, Any]:
+            name = names.get(str(item.get("doc_id", "")))
+            return {**item, "file": name} if name else item
+
+        for event in events:
+            kind = event.get("type")
+            if kind in ("sources", "done") and isinstance(event.get("sources"), list):
+                event = {**event, "sources": [rename(s) for s in event["sources"]]}  # type: ignore[union-attr]
+            elif kind == "notes" and isinstance(event.get("notes"), dict):
+                event = {**event, "notes": rename(event["notes"])}  # type: ignore[arg-type]
+            yield event
 
     def user_notes(self, principal: Principal, doc_id: str) -> Iterator[dict[str, object]]:
         """Study notes for one of this user's documents (others look like "not found")."""
@@ -240,7 +264,7 @@ class Container:
                 ]
             )
         self.accounts.record_activity(principal, "notes")
-        return self.rag.stream_notes(doc_id)
+        return self._own_names(principal, self.rag.stream_notes(doc_id))
 
     def user_indexing(self, principal: Principal) -> dict[str, object]:
         """Background-indexing progress for this user's documents only."""

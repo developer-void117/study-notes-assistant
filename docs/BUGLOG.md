@@ -27,6 +27,26 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-036: "Show me all the coding questions" listed 2 of the 5 questions
+- Date: 2026-12-26
+- Stage: retrieval
+- Symptom: on a 17-page past-paper PDF with 5 coding questions (pages 3, 5, 8, 11, 13), the answer listed only questions 2 and 4, and did not say the list might be incomplete.
+- Error: none (incomplete answer).
+- Root cause: the model only ever saw the top 5 retrieved chunks. "List every X" questions need the whole document, and the chunks for questions 1, 3 and 5 ranked below the cut.
+- Fix: search now decides which documents are relevant, and those documents are sent whole, page by page, while they fit `FULL_DOC_MAX_TOKENS` (100k, capped at 60% of TPM); larger ones fall back to their chunks. The prompt tells the model to list every matching item. `PROMPT_VERSION` bumped to v2 (app/rag/service.py, app/rag/prompt.py, app/config.py).
+- Regression test: tests/test_rag.py::test_list_all_question_reads_every_page_of_the_document (plus the fallback and off-switch tests). Checked on a copy of the real PDF: all 5 questions, each cited to its page, in 3 s.
+- Lesson: top-k retrieval answers "what is X" well but silently fails on "list all X". When documents are small enough, let retrieval choose documents and let the model read them.
+
+## BUG-035: Citations for a shared PDF showed the first uploader's file name
+- Date: 2026-12-26
+- Stage: security
+- Symptom: found while reviewing BUG-032's fix: answers and notes for a PDF that two users uploaded cited the file under the first uploader's name, revealing what another user called their file.
+- Error: none (wrong output).
+- Root cause: chunks store the file name from the first upload, and cached answers are shared between users, so per-user names can't be baked into the stored sources.
+- Fix: sources now carry `doc_id`, and the container renames sources and notes to the asking user's own file name on the way out (app/container.py `_own_names`, app/rag/service.py, app/api/schemas.py).
+- Regression test: tests/test_accounts.py::test_citations_show_each_users_own_file_name
+- Lesson: shared, content-addressed storage needs a per-user view at every output, including cached results.
+
 ## BUG-034: An empty `UI_PASSWORD=` turned on a password screen with a blank password
 - Date: 2026-12-26
 - Stage: security
