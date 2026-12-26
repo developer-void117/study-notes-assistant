@@ -230,10 +230,13 @@ def test_hosted_secrets_reach_the_settings(monkeypatch: pytest.MonkeyPatch) -> N
         os.environ.pop("UI_PASSWORD", None)
 
 
-def test_delete_needs_checkbox_and_confirm_not_one_click(
+def test_delete_from_the_menu_is_one_click_and_only_on_click(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Regression test for BUG-027: one click on a document's Delete must never delete it."""
+    """Delete needs no confirmation (user request), but still only fires on its own click.
+
+    BUG-027 safety kept: an idle rerun never deletes, and only the clicked document goes.
+    """
     from app.ingestion.registry import DocumentRecord, DocumentRegistry
 
     def widget(items, key: str):  # type: ignore[no-untyped-def]
@@ -260,21 +263,14 @@ def test_delete_needs_checkbox_and_confirm_not_one_click(
     assert not at.exception
     assert accounts.owns(user, doc_id)  # the first account adopted the ownerless document
 
-    widget(at.button, f"d_{doc_id}").click().run()  # the menu's Delete only opens the dialog
-    assert not at.exception
-    assert at.session_state["delete_request"] == doc_id
+    at.run()  # an idle rerun (e.g. the progress fragment) deletes nothing
     assert registry.get_document(doc_id) is not None
-    confirm = widget(at.button, f"confirm_del_{doc_id}")
-    assert confirm.disabled  # disabled until the box is ticked
+    assert not any(c.key == f"sure_{doc_id}" for c in at.checkbox)  # no confirm box any more
 
-    at.run()  # an unrelated rerun (e.g. the progress fragment) deletes nothing either
-    assert registry.get_document(doc_id) is not None
-
-    widget(at.checkbox, f"sure_{doc_id}").check().run()
-    widget(at.button, f"confirm_del_{doc_id}").click().run()
+    widget(at.button, f"d_{doc_id}").click().run()
     assert not at.exception
     assert registry.get_document(doc_id) is None
-    assert "delete_request" not in at.session_state
+    assert any("Deleted lecture.pdf" in str(t.value) for t in at.toast)
 
 
 def test_google_button_only_when_configured(

@@ -55,7 +55,7 @@ citations (file + page) for every claim.
 |---|---|
 | Retrieval quality | hit-rate@5 **1.00**, MRR **1.000** on 20 labelled questions; "Not found" gate refuses **3/3** off-topic questions and passes **20/20** answerable ones ([details](#evaluation-results)) |
 | Accounts | Sign in with Google (server-verified ID tokens), Argon2id passwords (NIST 800-63B rules), only SHA-256 of session tokens stored, idle + absolute expiry, per-user and per-IP lockout, same reply for wrong password and unknown user, IPs stored only as HMACs |
-| Tests | **374** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
+| Tests | **378** pytest tests (unit, API, security, Streamlit UI, real Postgres + pgvector in CI); the AI API is always mocked |
 | Free-tier cost control | 2 rate limiters, 2 persistent daily counters, 3 caches (answers, embeddings, notes); off-topic questions cost no AI request |
 | Security | API key auth, per-IP rate limits, PDF validation (magic bytes, size, pages, encryption), prompt-injection defences, secret redaction, gitleaks, pip-audit, bandit, non-root read-only container |
 | Engineering log | [36 bugs](docs/BUGLOG.md) recorded with root cause, fix, regression test and lesson |
@@ -221,9 +221,10 @@ sets one on the profile page.
   PDF, and follow-ups like "explain the second one" use the last few messages. Ask about
   something only in another PDF and it switches to that one.
 - **Make notes:** type "make notes on it" after attaching, "summarise os notes", or use a
-  document's ⋮ menu. You get structured study notes for the whole document (key concepts,
-  formulas, a quick review), each point citing its page, with a *Download notes* button.
-  Notes are cached, so asking again costs nothing.
+  document's ⋮ menu. You get study notes covering the whole document in order (tables,
+  exact commands and code, common mistakes, a quick review), with a *Download notes (PDF)*
+  button. If the AI hits its length limit it continues where it stopped (up to 2 extra
+  requests), so notes don't end halfway. Notes are cached, so asking again costs nothing.
 - **Quiz me** from a document's ⋮ menu or under its notes. Up to 10 multiple-choice
   questions in the style of your exam (set *Exam* and *Level* in Profile → Study plan),
   written only from that PDF; fewer when the PDF is short, and none for a PDF with too
@@ -237,8 +238,8 @@ sets one on the profile page.
   home screen lists up to 10 questions due today. A wrong answer is due the next day; correct
   answers in a row come back after 3, then 7, then 14 days; nothing is scheduled after the
   exam date. Revision uses no AI requests.
-- **Delete** a document from its ⋮ menu: tick "Yes, delete this file", then *Delete*. The
-  PDF, its chunks and its vectors are removed.
+- **Delete** a document from its ⋮ menu → *Delete* (no confirmation step). The PDF, its
+  chunks and its vectors are removed.
 - The daily AI limits are enforced quietly: if the day's allowance runs out, the app says
   "Daily limit reached, resets at ..." (IST). The interface says "AI" and never names the
   model provider.
@@ -640,9 +641,10 @@ its root cause, fix, regression test and lesson.
   for the Gemini key since stage 0. Settings now hide inputs in errors, and logs also scrub
   connection-string passwords, including in third-party warnings.
 - **A screenshot run deleted real documents (BUG-027).** UI automation for the new delete
-  feature ran against the real local data folder, and one click removed a user's PDF. Delete
-  now needs a ticked checkbox plus a separate click (one click can't do it, tested), and UI
-  automation only ever runs against a throwaway `DATA_DIR`.
+  feature ran against the real local data folder, and one click removed a user's PDF. UI
+  automation now only ever runs against a throwaway `DATA_DIR`, and a delete fires only from
+  that document's own button (never on a rerun, tested). A confirmation checkbox was added,
+  then removed again at the user's request.
 - **Tests that could have called Gemini for real (BUG-021).** Moving indexing to a
   background thread created a code path the test doubles didn't cover. Every test now runs
   with a guard that makes creating a real Gemini client fail.

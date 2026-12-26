@@ -39,8 +39,12 @@ if str(ROOT) not in sys.path:
 from app.accounts.passwords import MIN_PASSWORD  # noqa: E402
 from app.accounts.service import timezones  # noqa: E402
 from app.config import get_settings  # noqa: E402
+from app.logging_config import get_logger  # noqa: E402
 from ui.api_client import ApiClient, ApiError  # noqa: E402
 from ui.intents import resolve_notes  # noqa: E402
+from ui.notes_pdf import notes_to_pdf  # noqa: E402
+
+log = get_logger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover
     from ui.local_backend import LocalBackend
@@ -690,6 +694,12 @@ def render_answer_footer(status: str, sources: list[dict[str, Any]]) -> None:
         render_citations(sources)
 
 
+@st.cache_data(max_entries=20, show_spinner=False)
+def notes_pdf_bytes(markdown: str, source_file: str) -> bytes:
+    """The notes as a PDF, built once per notes text (reruns reuse it)."""
+    return notes_to_pdf(markdown, source_file)
+
+
 def render_notes_footer(message: dict[str, Any], key: str) -> None:
     """Badge, coverage note and a download button under generated study notes."""
     info = message.get("notes", {})
@@ -699,15 +709,29 @@ def render_notes_footer(message: dict[str, Any], key: str) -> None:
             f"This document is long: the notes cover pages {info.get('pages')} of "
             f"{info.get('total_pages')}."
         )
-    stem = str(info.get("file", "notes")).rsplit(".", 1)[0] or "notes"
-    st.download_button(
-        "Download notes",
-        data=message["content"],
-        file_name=f"{stem} - notes.md",
-        mime="text/markdown",
-        icon=":material/download:",
-        key=f"dl_{key}",
-    )
+    source = str(info.get("file", "notes"))
+    stem = source.rsplit(".", 1)[0] or "notes"
+    try:
+        pdf = notes_pdf_bytes(str(message["content"]), source)
+    except Exception:  # never lose the notes over a layout problem: offer the text instead
+        log.exception("notes_pdf_failed")
+        st.download_button(
+            "Download notes",
+            data=message["content"],
+            file_name=f"{stem} - notes.md",
+            mime="text/markdown",
+            icon=":material/download:",
+            key=f"dl_{key}",
+        )
+    else:
+        st.download_button(
+            "Download notes (PDF)",
+            data=pdf,
+            file_name=f"{stem} - notes.pdf",
+            mime="application/pdf",
+            icon=":material/picture_as_pdf:",
+            key=f"dl_{key}",
+        )
     if info.get("doc_id") and st.button(
         "Quiz me",
         icon=":material/quiz:",
@@ -866,58 +890,27 @@ def indexing_panel(token: str) -> None:
 
 
 # --------------------------------------------------------------------------- sidebar
-def _request_delete(doc_id: str) -> None:
-    """Menu callback: ask for confirmation in the library row (no deletion yet)."""
-    st.session_state.delete_request = doc_id
+def _delete_now(doc_id: str, filename: str) -> None:
+    """Menu callback: delete this document right away.
 
-
-def _cancel_delete() -> None:
-    st.session_state.pop("delete_request", None)
-
-
-def confirm_delete(doc: dict[str, Any]) -> None:
-    """Inline confirmation that replaces the row's menu (BUG-027).
-
-    Deleting needs two deliberate actions, ticking the box and clicking the button,
-    and the request must still be for this document. A menu left open cannot
-    overlap it, because the menu is not drawn while the confirmation shows.
+    It runs only when this document's own Delete button is clicked (a callback with the
+    id bound as an argument), never on an idle rerun, so a stale menu cannot delete the
+    wrong file (BUG-027). The user asked for no confirmation step.
     """
-    doc_id = str(doc["doc_id"])
-    with st.container(border=True, key=f"confirm_box_{doc_id}"):
-        st.markdown(f"**Delete {esc(str(doc['filename']))}?**")
-        st.caption("It is removed from your library. You can upload it again later.")
-        sure = st.checkbox("Yes, delete this file", key=f"sure_{doc_id}")
-        col1, col2 = st.columns(2)
-        col1.button(
-            "Cancel", key=f"cancel_del_{doc_id}", use_container_width=True, on_click=_cancel_delete
-        )
-        confirmed = col2.button(
-            "Delete",
-            type="primary",
-            icon=":material/delete:",
-            key=f"confirm_del_{doc_id}",
-            disabled=not sure,
-            use_container_width=True,
-        )
-    if not (confirmed and sure and st.session_state.get("delete_request") == doc_id):
-        return
-    st.session_state.pop("delete_request", None)
-    token = current_token()
     try:
-        get_client().delete_document(token or "", doc_id, end_user_ip())
+        get_client().delete_document(current_token() or "", doc_id, end_user_ip())
     except ApiError as err:
         handle_api_error(err)
-        st.error(str(err), icon=":material/error:")
+        st.session_state.delete_error = str(err)
         return
     cached_documents.clear()
     cached_me.clear()
     st.session_state.focus = [d for d in st.session_state.get("focus", []) if d != doc_id]
-    st.session_state.flash = f"Deleted {doc['filename']}"
-    st.rerun()
+    st.session_state.flash = f"Deleted {filename}"
 
 
 def document_row(doc: dict[str, Any]) -> None:
-    """One library entry with a menu (make notes, delete), or its delete confirmation."""
+    """One library entry with a menu: make notes, quiz, delete."""
     doc_id = str(doc["doc_id"])
     info, menu = st.columns([6, 1], vertical_alignment="center")
     info.html(
@@ -925,9 +918,6 @@ def document_row(doc: dict[str, Any]) -> None:
         f"{esc(doc['filename'])}<small>{plural(int(doc['num_pages']), 'page')} · added "
         f"{esc(short_date(str(doc.get('ingested_at', ''))))}</small></div></div>"
     )
-    if st.session_state.get("delete_request") == doc_id:
-        confirm_delete(doc)
-        return
     with menu.popover("", icon=":material/more_vert:", help="Actions"):
         if st.button(
             "Make notes",
@@ -950,8 +940,8 @@ def document_row(doc: dict[str, Any]) -> None:
             icon=":material/delete:",
             key=f"d_{doc_id}",
             use_container_width=True,
-            on_click=_request_delete,
-            args=(doc_id,),
+            on_click=_delete_now,
+            args=(doc_id, str(doc["filename"])),
         )
 
 
@@ -1785,6 +1775,8 @@ def main() -> None:
 
     if flash := st.session_state.pop("flash", None):
         st.toast(flash, icon=":material/check_circle:")
+    if failed := st.session_state.pop("delete_error", None):
+        st.toast(failed, icon=":material/error:")
     sidebar(docs, usage, me)
     view = st.session_state.get("view", "chat")
     if view == "profile" and me and not me["user"]["is_guest"]:

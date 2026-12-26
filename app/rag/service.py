@@ -34,6 +34,7 @@ from app.rag.prompt import (
     PROMPT_VERSION,
     SYSTEM_PROMPT,
     build_context_prompt,
+    build_notes_continuation,
     build_notes_prompt,
     cited_numbers,
     is_not_found,
@@ -126,18 +127,19 @@ def about_other_documents(result: RetrievalResult, focus: Sequence[str], thresho
     return not any(r.chunk.doc_id in focus and (r.score or 0.0) >= threshold for r in scored)
 
 
-NOTES_TOKENS_PER_PAGE = 220
-NOTES_MIN_OUTPUT_TOKENS = 2500
+NOTES_TOKENS_PER_PAGE = 350
+NOTES_MIN_OUTPUT_TOKENS = 8000
+NOTES_MAX_CONTINUATIONS = 2
 
 
-def notes_output_tokens(pages: int, input_tokens: int, ceiling: int) -> int:
-    """Output cap for study notes: grows with the document so long PDFs get full notes.
+def notes_output_tokens(pages: int, ceiling: int) -> int:
+    """Output cap for one notes request: grows with the document so long PDFs get full notes.
 
     About ``NOTES_TOKENS_PER_PAGE`` per page, at least ``NOTES_MIN_OUTPUT_TOKENS``, never
-    more than the input itself (notes are shorter than the text) or ``ceiling``.
+    more than ``ceiling``. Only generated tokens cost anything, so the cap is generous:
+    code- and table-heavy notes can be longer than the document's own text (BUG-044).
     """
     wanted = max(NOTES_MIN_OUTPUT_TOKENS, pages * NOTES_TOKENS_PER_PAGE)
-    wanted = min(wanted, max(NOTES_MIN_OUTPUT_TOKENS, input_tokens))
     return max(256, min(wanted, ceiling))
 
 
@@ -463,13 +465,37 @@ class RAGService:
             prompt = build_notes_prompt(
                 doc.filename, [(p, "\n".join(texts)) for p, texts in ordered], covered
             )
-            out_cap = notes_output_tokens(
-                len(ordered), spent, self.settings.notes_max_output_tokens
+            out_cap = notes_output_tokens(len(ordered), self.settings.notes_max_output_tokens)
+            streamed = yield from self._stream_llm(
+                NOTES_SYSTEM_PROMPT, prompt, out_cap, strip=False
             )
-            streamed = yield from self._stream_llm(NOTES_SYSTEM_PROMPT, prompt, out_cap)
             if streamed is None:
                 return
             notes, usage, finish = streamed
+            rounds = 0
+            # Hit the length limit: ask for the rest, picking up where the notes stopped.
+            while (
+                finish == "MAX_TOKENS"
+                and rounds < NOTES_MAX_CONTINUATIONS
+                and not self.counter.is_exhausted()
+            ):
+                rounds += 1
+                log.info("notes_continue", round=rounds, pages=covered)
+                more = yield from self._stream_llm(
+                    NOTES_SYSTEM_PROMPT,
+                    build_notes_continuation(prompt, notes),
+                    out_cap,
+                    strip=False,
+                )
+                if more is None:  # an error event was already sent; keep what we have
+                    finish = "ERROR"
+                    break
+                part, more_usage, finish = more
+                notes += part
+                usage = {k: usage.get(k, 0) + more_usage.get(k, 0) for k in usage | more_usage}
+            if finish == "ERROR":
+                return
+            notes = notes.strip()
             if finish == "MAX_TOKENS":
                 tail = (
                     "\n\n---\n*These notes reached their length limit, so the last pages "
@@ -488,7 +514,12 @@ class RAGService:
 
     # ------------------------------------------------------------------ helpers
     def _stream_llm(
-        self, system: str, prompt: str, max_output_tokens: int | None = None
+        self,
+        system: str,
+        prompt: str,
+        max_output_tokens: int | None = None,
+        *,
+        strip: bool = True,
     ) -> Generator[Event, None, tuple[str, dict[str, int], str | None] | None]:
         """Stream deltas; return ``(text, usage, finish_reason)``, or None after an error event."""
         parts: list[str] = []
@@ -510,7 +541,8 @@ class RAGService:
         except LLMError as exc:
             yield self._error(exc)
             return None
-        return "".join(parts).strip(), usage, finish
+        text = "".join(parts)
+        return (text.strip() if strip else text), usage, finish
 
     def _done(
         self,

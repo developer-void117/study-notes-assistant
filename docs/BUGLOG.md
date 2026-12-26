@@ -27,6 +27,16 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-044: Notes for an 18-page PDF stopped at "Summary of Meta Characters" (fix for BUG-043 incomplete)
+- Date: 2026-12-26
+- Stage: LLM
+- Symptom: notes for "Week-3 Reguler Expression Notes.pdf" ended at section 20 with a lone "|" and the "reached their length limit" note; sections 21-27 were missing. They also stated that `a.p` does not match `a1p` (the PDF says it does).
+- Error: finish_reason MAX_TOKENS at about 2,500 output tokens.
+- Root cause: BUG-043's fix also capped the output at the document's own estimated text length. This PDF is short on prose but full of code, tables and lists, so notes need more tokens than the text; the cap came out at the 2,500 minimum. When the limit was hit, nothing fetched the rest.
+- Fix: the cap no longer depends on the text length (8,000 minimum, ~350 per page, `NOTES_MAX_OUTPUT_TOKENS` ceiling 12,000). If a reply still hits the limit, up to 2 continuation requests send the notes so far and ask for the rest from the exact cut point; the streamed and cached text join seamlessly (whitespace kept between parts). The prompt now asks for match / no-match lists to be copied exactly. `notes-v4` (which also drops page numbers on request) invalidates old cached notes (app/rag/service.py, app/rag/prompt.py).
+- Regression test: tests/test_notes_and_delete.py::test_notes_that_hit_the_limit_continue_where_they_stopped, ::test_notes_still_cut_after_two_continuations_say_so, ::test_notes_length_scales_with_the_document
+- Lesson: don't tie an output budget to the input size when the output format (tables, code, Markdown) is denser than the input; and when generation can be cut off, continue rather than only warn.
+
 ## BUG-043: Study notes for a 55-page PDF covered only the first few topics
 - Date: 2026-12-26
 - Stage: LLM
