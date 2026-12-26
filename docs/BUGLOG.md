@@ -27,6 +27,36 @@ Every bug hit or fixed while building this project is recorded here
 
 <!-- New entries go directly below this line, newest first. -->
 
+## BUG-050: Document menu stayed open over the page after "Quiz me"
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: after choosing Quiz me in a PDF's ⋮ menu, the quiz opened but the menu stayed open on top of the page, covering the calendar card until the user clicked elsewhere.
+- Error: none
+- Root cause: the menu was an unkeyed `st.popover`, whose open state lives only in the browser, so a rerun never closes it. The menu's buttons also ran their actions inline, after the popover was drawn, when its state can no longer be changed.
+- Fix: the menu is a keyed popover with `on_change="rerun"`; Make notes and Quiz me are now callbacks that close it before the page runs. The quiz itself is written in the page run (`pending_quiz`), so its spinner still shows (ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_quiz_me_closes_the_document_menu
+- Lesson: in Streamlit, anything that must change a widget's state belongs in a callback.
+
+## BUG-049: Questions answered "Not found" when there was nothing to search
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: attaching a broken PDF with a question ("what is this") showed the rejection and then "Not found in your notes". The same reply came for any question with an empty library. Each one used a search request (and a guest prompt) and counted as a question for the streak.
+- Error: none (the upload rejection was correct: "File is not a valid PDF (bad header)")
+- Root cause: `handle_submit` always went on to ask, even when every attachment failed or the library had no documents.
+- Fix: in those two cases the app replies itself with what to do, with no backend call (ui/streamlit_app.py, `local_reply`).
+- Regression test: tests/test_ui.py::test_empty_library_question_is_answered_without_a_search (the failed-attachment path was checked in a browser on a throwaway data folder)
+- Lesson: decide whether there is anything to answer from before spending a request.
+
+## BUG-048: Calendar did not show study done since it was last loaded
+- Date: 2026-12-26
+- Stage: UI
+- Symptom: after asking questions, making notes or taking a quiz, today's calendar day had no "studied" dot and its card said "Nothing recorded on this day", for up to a minute.
+- Error: none
+- Root cause: the calendar and day caches were only cleared when a focus session started or stopped. Study actions cleared the profile and streak cache but not the calendar's.
+- Fix: one `refresh_study_caches()` clears the profile, calendar and day caches, and every place that cleared the streak uses it (ui/streamlit_app.py).
+- Regression test: tests/test_ui.py::test_calendar_updates_right_after_a_question (fails on the old code)
+- Lesson: when two views show the same data, clear their caches together, from one helper.
+
 ## BUG-047: Calendar day card reused the streak strip's CSS class
 - Date: 2026-12-26
 - Stage: UI

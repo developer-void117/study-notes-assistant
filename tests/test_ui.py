@@ -501,3 +501,80 @@ def test_clicking_a_calendar_day_shows_its_details(
     assert "Nothing recorded on this day." in html or "still ahead" in html
     short = dt.strptime(month, "%Y-%m").strftime("%b")
     assert f"on 1 {short}" in html and "that week" in html  # totals follow the picked day
+
+
+def test_calendar_updates_right_after_a_question(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """BUG-048: the calendar kept its cached copy after a question, so today stayed empty."""
+    from ui.local_backend import LocalBackend
+
+    def fake_ask(self, token, question, end_user_ip=None, focus=None, history=None):  # type: ignore[no-untyped-def]
+        self.container.accounts.record_activity(self._principal(token), "questions")
+        yield {"type": "delta", "text": "An answer."}
+        yield {"type": "done", "status": "answered", "cached": False, "sources": [], "usage": {}}
+
+    def one_document(self, token):  # type: ignore[no-untyped-def]
+        doc = {"doc_id": "d" * 64, "filename": "os.pdf", "num_pages": 3, "num_chunks": 3}
+        return [{**doc, "ingested_at": "2026-12-26T00:00:00+00:00", "index": None}]
+
+    monkeypatch.setattr(LocalBackend, "ask_stream", fake_ask)
+    monkeypatch.setattr(LocalBackend, "documents", one_document)
+    at = _signed_up(monkeypatch, tmp_path)
+    html = " ".join(str(h.proto) for h in at.get("html"))
+    assert "Nothing recorded on this day." in html  # today, before studying
+    at.chat_input[0].set_value("What is a semaphore?").run()
+    assert not at.exception
+    at.run()
+    html = " ".join(str(h.proto) for h in at.get("html"))
+    assert "Studied: 1 question" in html
+
+
+def test_empty_library_question_is_answered_without_a_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """BUG-049: with nothing to search, the app used a request to say "Not found"."""
+    from ui.local_backend import LocalBackend
+
+    def must_not_ask(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the backend should not be asked")
+
+    monkeypatch.setattr(LocalBackend, "ask_stream", must_not_ask)
+    at = _signed_up(monkeypatch, tmp_path)
+    at.chat_input[0].set_value("What is a semaphore?").run()
+    assert not at.exception
+    assert any("Your library is empty" in m.value for m in at.markdown)
+
+
+def test_quiz_me_closes_the_document_menu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """BUG-050: the menu stayed open over the page after "Quiz me"."""
+    from ui.local_backend import LocalBackend
+
+    doc_id = "d" * 64
+
+    def one_document(self, token):  # type: ignore[no-untyped-def]
+        doc = {"doc_id": doc_id, "filename": "os.pdf", "num_pages": 3, "num_chunks": 3}
+        return [{**doc, "ingested_at": "2026-12-26T00:00:00+00:00", "index": None}]
+
+    def fake_quiz(self, token, doc, topic=None, end_user_ip=None):  # type: ignore[no-untyped-def]
+        question = {
+            "question_id": "q1",
+            "doc_id": doc,
+            "file": "os.pdf",
+            "topic": "Deadlock",
+            "question": "Which is a Coffman condition?",
+            "options": ["Hold and wait", "Paging", "Caching", "Spooling"],
+            "page": 2,
+        }
+        return {"file": "os.pdf", "questions": [question], "requested": 10}
+
+    monkeypatch.setattr(LocalBackend, "documents", one_document)
+    monkeypatch.setattr(LocalBackend, "quiz", fake_quiz)
+    at = _signed_up(monkeypatch, tmp_path)
+    menu_key = f"menu_{doc_id[:16]}"
+    at.session_state[menu_key] = True  # the user opened the menu
+    at.run()
+    next(b for b in at.button if b.label == "Quiz me").click().run()
+    assert not at.exception
+    assert at.session_state["view"] == "quiz"
+    assert at.session_state[menu_key] is False

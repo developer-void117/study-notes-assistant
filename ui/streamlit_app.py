@@ -553,10 +553,20 @@ def current_token() -> str | None:
     return st.session_state.get("token")
 
 
+def refresh_study_caches() -> None:
+    """Forget the profile, streak and calendar after anything that counts as studying.
+
+    The calendar shows study actions too, so it must refresh with the streak (BUG-048).
+    """
+    cached_me.clear()
+    cached_calendar.clear()
+    cached_day.clear()
+
+
 def clear_user_caches() -> None:
     """Forget cached per-user data (after sign-in, sign-out, uploads, questions)."""
     cached_documents.clear()
-    cached_me.clear()
+    refresh_study_caches()
     cached_usage.clear()
     cached_revision.clear()
 
@@ -1100,9 +1110,7 @@ def _countdown(seconds_left: int, total_minutes: int, label: str, color: str) ->
 
 def _refresh_focus() -> None:
     cached_focus.clear()
-    cached_calendar.clear()
-    cached_day.clear()
-    cached_me.clear()
+    refresh_study_caches()
 
 
 def _stop_focus(token: str, automatic: bool) -> None:
@@ -1374,7 +1382,7 @@ def _delete_now(doc_id: str, filename: str) -> None:
         st.session_state.delete_error = str(err)
         return
     cached_documents.clear()
-    cached_me.clear()
+    refresh_study_caches()
     st.session_state.focus = [d for d in st.session_state.get("focus", []) if d != doc_id]
     st.session_state.flash = f"Deleted {filename}"
 
@@ -1393,23 +1401,28 @@ def _document_row(doc: dict[str, Any], doc_id: str) -> None:
         f"{esc(doc['filename'])}<small>{plural(int(doc['num_pages']), 'page')} · added "
         f"{esc(short_date(str(doc.get('ingested_at', ''))))}</small></div></div>"
     )
-    with menu.popover("", icon=":material/more_vert:", help="Actions"):
-        if st.button(
+    # A keyed, stateful menu so each action can close it (BUG-050: it stayed open over
+    # the page after "Quiz me"). Closing only works from callbacks, which run first.
+    menu_key = f"menu_{doc_id[:16]}"
+    with menu.popover(
+        "", icon=":material/more_vert:", help="Actions", key=menu_key, on_change="rerun"
+    ):
+        st.button(
             "Make notes",
             icon=":material/edit_note:",
             key=f"n_{doc_id}",
             use_container_width=True,
-        ):
-            st.session_state.pending = {
-                "doc_ids": [doc_id],
-                "label": f"Make notes on {doc['filename']}",
-            }
-            st.session_state.view = "chat"
-            st.rerun()
-        if st.button(
-            "Quiz me", icon=":material/quiz:", key=f"q_{doc_id}", use_container_width=True
-        ):
-            start_quiz(doc_id)
+            on_click=_menu_notes,
+            args=(doc_id, str(doc["filename"]), menu_key),
+        )
+        st.button(
+            "Quiz me",
+            icon=":material/quiz:",
+            key=f"q_{doc_id}",
+            use_container_width=True,
+            on_click=_menu_quiz,
+            args=(doc_id, menu_key),
+        )
         st.button(
             "Delete",
             icon=":material/delete:",
@@ -1418,6 +1431,23 @@ def _document_row(doc: dict[str, Any], doc_id: str) -> None:
             on_click=_delete_now,
             args=(doc_id, str(doc["filename"])),
         )
+
+
+def _close_menu(menu_key: str) -> None:
+    st.session_state[menu_key] = False
+
+
+def _menu_notes(doc_id: str, filename: str, menu_key: str) -> None:
+    """Menu callback: make notes on this document in the chat."""
+    _close_menu(menu_key)
+    st.session_state.pending = {"doc_ids": [doc_id], "label": f"Make notes on {filename}"}
+    st.session_state.view = "chat"
+
+
+def _menu_quiz(doc_id: str, menu_key: str) -> None:
+    """Menu callback: the quiz itself is written in the page run (it shows a spinner)."""
+    _close_menu(menu_key)
+    st.session_state.pending_quiz = doc_id
 
 
 def sign_out() -> None:
@@ -1626,7 +1656,7 @@ def profile_page(me: dict[str, Any]) -> None:
                 handle_api_error(err)
                 st.error(str(err), icon=":material/error:")
             else:
-                cached_me.clear()
+                refresh_study_caches()
                 st.session_state.flash = "Profile saved."
                 st.rerun()
     has_password = bool(user.get("has_password", True))
@@ -1723,7 +1753,7 @@ def start_quiz(doc_id: str, topic: str | None = None) -> None:
             st.session_state.flash = str(err)
             st.rerun()
     cached_usage.clear()
-    cached_me.clear()
+    refresh_study_caches()
     title = f"Practise: {topic}" if topic else f"Quiz: {quiz['file']}"
     _open_quiz(title, "quiz", quiz["questions"], doc_id=doc_id, requested=quiz["requested"])
 
@@ -1790,7 +1820,7 @@ def _finish_quiz() -> None:
     st.session_state.pop("quiz", None)
     st.session_state.view = "chat"
     cached_revision.clear()
-    cached_me.clear()
+    refresh_study_caches()
 
 
 def quiz_page() -> None:
@@ -1937,7 +1967,7 @@ def study_plan_form(study: dict[str, Any]) -> None:
                 handle_api_error(err)
                 st.error(str(err), icon=":material/error:")
             else:
-                cached_me.clear()
+                refresh_study_caches()
                 cached_revision.clear()
                 st.session_state.flash = "Study plan saved."
                 st.rerun()
@@ -2155,7 +2185,7 @@ def attach(files: list[Any]) -> list[str]:
             expanded=bool(failed),
         )
     cached_documents.clear()
-    cached_me.clear()
+    refresh_study_caches()
     content = "\n".join(f"- {line}" for line in lines)
     if added:
         content += "\n\nAsk a question about it, or make study notes:"
@@ -2165,6 +2195,13 @@ def attach(files: list[Any]) -> list[str]:
     if added:
         st.session_state.focus = added
     return added
+
+
+def local_reply(content: str) -> None:
+    """An assistant message the app writes itself (no AI call)."""
+    with st.chat_message("assistant", avatar=BOT_AVATAR):
+        st.markdown(content)
+    st.session_state.messages.append({"role": "assistant", "kind": "info", "content": content})
 
 
 def handle_submit(text: str, files: list[Any], docs: list[dict[str, Any]]) -> None:
@@ -2182,6 +2219,20 @@ def handle_submit(text: str, files: list[Any], docs: list[dict[str, Any]]) -> No
         if added:  # no question: offer notes for what was just added
             st.session_state.messages[-1]["actions"] = notes_actions(docs, added)
             st.rerun()
+        return
+    # Answer locally when there is nothing to answer from (BUG-049): no search, no AI
+    # request, no guest prompt used, and no misleading "Not found in your notes".
+    if files and not added:
+        local_reply(
+            "I couldn't add the attached file, so I didn't answer yet. Check that it is a "
+            "PDF that opens normally and attach it again."
+        )
+        return
+    if not docs:
+        local_reply(
+            "Your library is empty, so there is nothing to answer from yet. Click **+** in "
+            "the message box to attach a PDF, then ask again."
+        )
         return
     intent = resolve_notes(text, docs, st.session_state.get("focus", []))
     if intent is None:
@@ -2201,7 +2252,7 @@ def handle_submit(text: str, files: list[Any], docs: list[dict[str, Any]]) -> No
     else:
         make_notes(intent.doc_ids)
     cached_usage.clear()
-    cached_me.clear()
+    refresh_study_caches()
     st.rerun()  # redraw so the header, streak and sidebar show the new counts
 
 
@@ -2222,7 +2273,7 @@ def run_pending(docs: list[dict[str, Any]]) -> None:
     render_message(user_msg, f"m{len(st.session_state.messages)}", latest=False)
     make_notes(doc_ids)
     cached_usage.clear()
-    cached_me.clear()
+    refresh_study_caches()
     st.rerun()  # redraw so the header, streak and sidebar show the new counts
 
 
@@ -2264,6 +2315,8 @@ def main() -> None:
     if failed := st.session_state.pop("delete_error", None):
         st.toast(failed, icon=":material/error:")
     sidebar(docs, usage, me)
+    if quiz_doc := st.session_state.pop("pending_quiz", None):
+        start_quiz(str(quiz_doc))
     view = st.session_state.get("view", "chat")
     if view == "profile" and me and not me["user"]["is_guest"]:
         profile_page(me)
